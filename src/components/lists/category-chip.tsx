@@ -4,32 +4,37 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import {
-  CATEGORY_SLUGS,
   CUSTOM_CATEGORY_CHIP_CLASS,
-  categoryMeta,
   customCategoryColorStyles,
   getCategoryDisplay,
 } from "@/lib/categories";
 import { copy, type AppLocale } from "@/lib/i18n";
-import type { ListCategoryRecord, ListItemRecord } from "@/lib/types";
+import type { ListCategoryRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type CategoryChipProps = {
-  item: Pick<ListItemRecord, "category" | "custom_category_label">;
+  category: string | null;
   locale: AppLocale;
   customCategories: ListCategoryRecord[];
   onPick: (category: string | null) => Promise<void> | void;
+  onOpenSettings?: () => void;
 };
 
 const MENU_WIDTH = 224;
 
-export function CategoryChip({ item, locale, customCategories, onPick }: CategoryChipProps) {
+export function CategoryChip({
+  category,
+  locale,
+  customCategories,
+  onPick,
+  onOpenSettings,
+}: CategoryChipProps) {
   const t = copy[locale];
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
-  const display = getCategoryDisplay(item, t, customCategories);
+  const display = getCategoryDisplay(category, customCategories);
   const isRtl = locale === "he";
 
   useLayoutEffect(() => {
@@ -113,31 +118,6 @@ export function CategoryChip({ item, locale, customCategories, onPick }: Categor
             >
               <p className="px-2 pb-1 text-xs font-medium text-ink/56">{t.pickCategory}</p>
               <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
-                {CATEGORY_SLUGS.map((slug) => {
-                  const labelKey = categoryMeta[slug].labelKey as keyof typeof t;
-                  return (
-                    <button
-                      key={slug}
-                      type="button"
-                      className="flex w-full items-center justify-between rounded-xl px-2 py-2 text-start text-sm text-ink/82 transition hover:bg-olive/8"
-                      onClick={async () => {
-                        await onPick(slug);
-                        setOpen(false);
-                      }}
-                    >
-                      <span>{t[labelKey]}</span>
-                      <span
-                        className={cn(
-                          "h-2.5 w-2.5 rounded-full",
-                          slug === "other" ? "border border-olive/26 bg-paper" : "bg-olive/30",
-                        )}
-                      />
-                    </button>
-                  );
-                })}
-                {customCategories.length > 0 ? (
-                  <div className="my-1 h-px bg-olive/14" />
-                ) : null}
                 {customCategories.map((cat) => (
                   <button
                     key={cat.id}
@@ -158,6 +138,22 @@ export function CategoryChip({ item, locale, customCategories, onPick }: Categor
                     />
                   </button>
                 ))}
+
+                {customCategories.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-olive/20 bg-paper/60 px-2 py-2 text-xs text-ink/62">
+                    <button
+                      type="button"
+                      className="underline decoration-olive/40 underline-offset-2"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenSettings?.();
+                      }}
+                    >
+                      {t.addCategoriesInSettings}
+                    </button>
+                  </div>
+                ) : null}
+
                 <button
                   type="button"
                   className="flex w-full rounded-xl px-2 py-2 text-start text-sm text-tomato transition hover:bg-tomato/8"

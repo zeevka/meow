@@ -2,7 +2,7 @@ import { notFound, redirect } from "next/navigation";
 
 import { ListClient } from "@/components/lists/list-client";
 import { fetchListForSession } from "@/lib/custom-auth";
-import { getSessionToken } from "@/lib/auth-session";
+import { createClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
@@ -14,9 +14,12 @@ type PageProps = {
 
 export default async function ListPage({ params }: PageProps) {
   const { shareSlug } = await params;
-  const sessionToken = await getSessionToken();
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
-  if (!sessionToken) {
+  if (!user) {
     redirect(`/?next=/lists/${shareSlug}`);
   }
 

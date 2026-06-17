@@ -1,7 +1,6 @@
 import { apiJson } from "@/lib/http";
 import { normalizeProductName } from "@/lib/normalize";
 import type {
-  ClassifierModel,
   ListCategoryRecord,
   ListItemRecord,
   ListPayload,
@@ -30,19 +29,6 @@ export async function renameList(listId: string, title: string) {
   return apiJson<ListRecord>(`/api/lists/${listId}`, {
     method: "PATCH",
     body: JSON.stringify({ title }),
-  });
-}
-
-export async function updateListSettings(
-  listId: string,
-  settings: { classifierModel: ClassifierModel },
-) {
-  return apiJson<ListRecord>(`/api/lists/${listId}`, {
-    method: "PATCH",
-    body: JSON.stringify({
-      action: "settings",
-      classifierModel: settings.classifierModel,
-    }),
   });
 }
 
@@ -199,7 +185,6 @@ export async function deleteListItem(params: {
 export async function setItemCategory(params: {
   itemId: string;
   category: string | null;
-  customLabel: string | null;
   deviceId: string;
   mutationId: string;
 }) {
@@ -246,10 +231,23 @@ export async function clearListItemCategories(shareSlug: string) {
   });
 }
 
-export async function classifyListItems(shareSlug: string) {
-  return apiJson<{ updated: ListItemRecord[] }>("/api/list-items/classify", {
+export async function classifyListItems(
+  shareSlug: string,
+  options: { allowNewCategories: boolean; scope: "all" | "uncategorized" },
+) {
+  return apiJson<{
+    updated: ListItemRecord[];
+    createdCategories: ListCategoryRecord[];
+  }>("/api/list-items/classify", {
     method: "POST",
-    body: JSON.stringify({ shareSlug }),
+    body: JSON.stringify({ shareSlug, ...options }),
+  });
+}
+
+export async function reorderListCategories(listId: string, categoryIds: string[]) {
+  return apiJson<{ ok: true }>(`/api/lists/${listId}/categories/reorder`, {
+    method: "POST",
+    body: JSON.stringify({ categoryIds }),
   });
 }
 
@@ -308,7 +306,6 @@ export async function replayOfflineMutation(mutation: OfflineMutation) {
       return setItemCategory({
         itemId: mutation.itemId,
         category: mutation.category,
-        customLabel: mutation.customLabel,
         deviceId: mutation.deviceId,
         mutationId: mutation.mutationId,
       });
@@ -334,7 +331,6 @@ export function applyOptimisticAdd(
     name: params.name,
     normalized_name: normalizeProductName(params.name),
     category: null,
-    custom_category_label: null,
     category_source: null,
     status: "active",
     sort_index: params.sortIndex,

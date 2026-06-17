@@ -13,13 +13,12 @@ import {
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 
-import { ClassifyButton } from "@/components/lists/classify-button";
 import { CollaboratorChip } from "@/components/lists/collaborator-chip";
 import { Composer } from "@/components/lists/composer";
 import { ItemRow } from "@/components/lists/item-row";
 import { SettingsSheet } from "@/components/lists/settings-sheet";
 import { SortToggle, type SortMode } from "@/components/lists/sort-toggle";
-import { CATEGORY_SLUGS, DEFAULT_CUSTOM_CATEGORY_COLOR } from "@/lib/categories";
+import { DEFAULT_CUSTOM_CATEGORY_COLOR } from "@/lib/categories";
 import {
   addListItem,
   applyOptimisticAdd,
@@ -30,6 +29,7 @@ import {
   classifyListItems,
   clearListItemCategories,
   createListCategory,
+  reorderListCategories,
   finishShopping,
   deleteListCategory,
   renameListCategory,
@@ -43,7 +43,6 @@ import {
   setItemCategory,
   startShopping,
   updateListItemName,
-  updateListSettings,
   updateProfileLocale,
 } from "@/lib/data/lists";
 import {
@@ -54,12 +53,7 @@ import {
 } from "@/lib/offline-queue";
 import { copy, getDirection, type AppLocale } from "@/lib/i18n";
 import { normalizeProductName } from "@/lib/normalize";
-import type {
-  ClassifierModel,
-  ListItemRecord,
-  ListPayload,
-  OfflineMutation,
-} from "@/lib/types";
+import type { ListCategoryRecord, ListItemRecord, ListPayload, OfflineMutation } from "@/lib/types";
 import { isNetworkLikeError } from "@/lib/utils";
 
 type ListClientProps = {
@@ -77,9 +71,8 @@ export function ListClient({ initialData }: ListClientProps) {
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [sortMode, setSortMode] = useState<SortMode>("time");
-  const [isClassifying, setIsClassifying] = useState(false);
+  const [busyClassify, setBusyClassify] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [savingModel, setSavingModel] = useState(false);
   const [busyBulk, setBusyBulk] = useState<"archive" | "restore" | "clear" | null>(null);
   const [busyShopping, setBusyShopping] = useState<"start" | "finish" | null>(null);
   const [busyCategoryId, setBusyCategoryId] = useState<string | null>(null);
@@ -114,26 +107,15 @@ export function ListClient({ initialData }: ListClientProps) {
       return [...activeItems].sort((left, right) => left.sort_index - right.sort_index);
     }
 
-    const order = [...CATEGORY_SLUGS, null] as const;
-    const fallback = order.indexOf("other");
-    const nullIndex = order.indexOf(null);
-
-    function getRank(category: string | null) {
-      if (category === null) {
-        return nullIndex;
-      }
-
-      const rank = order.indexOf(category as (typeof order)[number]);
-      if (rank >= 0) {
-        return rank;
-      }
-
-      return fallback;
-    }
+    const categoryOrder = new Map(
+      (data.categories ?? []).map((category, index) => [category.id, index]),
+    );
 
     return [...activeItems].sort((left, right) => {
-      const leftRank = getRank(left.category);
-      const rightRank = getRank(right.category);
+      const leftRank =
+        left.category == null ? Number.POSITIVE_INFINITY : (categoryOrder.get(left.category) ?? Number.POSITIVE_INFINITY);
+      const rightRank =
+        right.category == null ? Number.POSITIVE_INFINITY : (categoryOrder.get(right.category) ?? Number.POSITIVE_INFINITY);
 
       if (leftRank !== rightRank) {
         return leftRank - rightRank;
@@ -141,7 +123,7 @@ export function ListClient({ initialData }: ListClientProps) {
 
       return left.sort_index - right.sort_index;
     });
-  }, [activeItems, sortMode]);
+  }, [activeItems, data.categories, sortMode]);
   const archivedItems = [...data.items]
     .filter((item) => item.status === "archived")
     .sort((left, right) =>
@@ -543,18 +525,14 @@ export function ListClient({ initialData }: ListClientProps) {
   }
 
   async function handlePickCategory(itemId: string, category: string | null) {
-    const targetItem = data.items.find((item) => item.id === itemId);
     const mutationId = crypto.randomUUID();
     const deviceId = getDeviceId();
-    const customLabel =
-      category === "other" ? (targetItem?.custom_category_label ?? null) : null;
 
     await runQueuedMutation(
       (current) =>
         applyOptimisticItemChange(current, itemId, (item) => ({
           ...item,
           category,
-          custom_category_label: customLabel,
           category_source: category === null ? null : "manual",
           _optimistic: true,
           _queued: !online,
@@ -563,7 +541,6 @@ export function ListClient({ initialData }: ListClientProps) {
         setItemCategory({
           itemId,
           category,
-          customLabel,
           deviceId,
           mutationId,
         }),
@@ -573,7 +550,6 @@ export function ListClient({ initialData }: ListClientProps) {
         kind: "setCategory",
         itemId,
         category,
-        customLabel,
         deviceId,
         mutationId,
         createdAt: new Date().toISOString(),
@@ -581,47 +557,68 @@ export function ListClient({ initialData }: ListClientProps) {
     );
   }
 
-  async function handleClassify() {
-    if (!online || isClassifying) {
+  function mergeCategories(
+    existing: ListCategoryRecord[],
+    created: ListCategoryRecord[],
+  ) {
+    const byId = new Map(existing.map((category) => [category.id, category]));
+    for (const category of created) {
+      byId.set(category.id, category);
+    }
+    return Array.from(byId.values()).sort((left, right) => left.sort_index - right.sort_index);
+  }
+
+  async function handleClassify(params: {
+    allowNewCategories: boolean;
+    scope: "all" | "uncategorized";
+  }) {
+    if (!online || busyClassify) {
       return;
     }
 
-    setIsClassifying(true);
+    setBusyClassify(true);
     setNotice(null);
 
     try {
-      const result = await classifyListItems(data.list.share_slug);
-      console.log("[classify] success, updated rows:", result);
-      await refetch();
+      const result = await classifyListItems(data.list.share_slug, params);
+      queryClient.setQueryData<ListPayload>(queryKey, (current) => {
+        const base = current ?? data;
+        const itemsById = new Map(result.updated.map((item) => [item.id, item]));
+        const categories = mergeCategories(base.categories ?? [], result.createdCategories);
+
+        return {
+          ...base,
+          categories,
+          items: base.items.map((item) => itemsById.get(item.id) ?? item),
+        };
+      });
     } catch (error) {
       console.error("[classify] client error:", error);
       const detail = error instanceof Error ? error.message : String(error);
       setNotice(`${t.classifyError}: ${detail}`);
+      throw error instanceof Error ? error : new Error(detail);
     } finally {
-      setIsClassifying(false);
+      setBusyClassify(false);
     }
   }
 
-  async function handleSelectModel(model: ClassifierModel) {
-    if (model === data.list.classifier_model || savingModel) {
-      return;
-    }
-
+  async function handleReorderCategories(categoryIds: string[]) {
     const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
+    const orderMap = new Map(categoryIds.map((id, index) => [id, index]));
     queryClient.setQueryData<ListPayload>(queryKey, {
       ...previous,
-      list: { ...previous.list, classifier_model: model },
+      categories: [...previous.categories]
+        .map((category) => ({
+          ...category,
+          sort_index: orderMap.get(category.id) ?? category.sort_index,
+        }))
+        .sort((left, right) => left.sort_index - right.sort_index),
     });
-
-    setSavingModel(true);
     try {
-      await updateListSettings(data.list.id, { classifierModel: model });
-      await refetch();
+      await reorderListCategories(data.list.id, categoryIds);
     } catch (error) {
       queryClient.setQueryData(queryKey, previous);
-      setNotice(error instanceof Error ? error.message : t.saveSettingsError);
-    } finally {
-      setSavingModel(false);
+      throw error instanceof Error ? error : new Error(t.categoryError);
     }
   }
 
@@ -834,7 +831,6 @@ export function ListClient({ initialData }: ListClientProps) {
               ...item,
               category: null,
               category_source: null,
-              custom_category_label: null,
               _optimistic: true,
             }
           : item,
@@ -1032,13 +1028,6 @@ export function ListClient({ initialData }: ListClientProps) {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-              <ClassifyButton
-                activeItems={activeItems}
-                online={online}
-                isClassifying={isClassifying}
-                locale={locale}
-                onClick={handleClassify}
-              />
               <SortToggle value={sortMode} locale={locale} onChange={handleSortModeChange} />
             </div>
 
@@ -1054,6 +1043,7 @@ export function ListClient({ initialData }: ListClientProps) {
                     locale={locale}
                     item={item}
                     customCategories={customCategories}
+                    onOpenSettings={() => setSettingsOpen(true)}
                     onRename={handleRenameItem}
                     onArchive={handleItemToggle}
                     onRestore={handleRestoreItem}
@@ -1092,6 +1082,7 @@ export function ListClient({ initialData }: ListClientProps) {
                       locale={locale}
                       item={item}
                       customCategories={customCategories}
+                      onOpenSettings={() => setSettingsOpen(true)}
                       onRename={handleRenameItem}
                       onArchive={handleItemToggle}
                       onRestore={handleRestoreItem}
@@ -1128,6 +1119,7 @@ export function ListClient({ initialData }: ListClientProps) {
                       locale={locale}
                       item={item}
                       customCategories={customCategories}
+                      onOpenSettings={() => setSettingsOpen(true)}
                       onRename={handleRenameItem}
                       onArchive={handleItemToggle}
                       onRestore={handleRestoreItem}
@@ -1157,27 +1149,29 @@ export function ListClient({ initialData }: ListClientProps) {
         </main>
       </div>
 
-      <SettingsSheet
-        open={settingsOpen}
-        locale={locale}
-        classifierModel={data.list.classifier_model ?? "smart"}
-        savingModel={savingModel}
-        activeCount={activeItems.length}
-        archivedCount={archivedItems.length}
-        aiCategorizedCount={aiCategorizedCount}
-        busyBulk={busyBulk}
-        customCategories={customCategories}
-        busyCategoryId={busyCategoryId}
-        busyCreateCategory={busyCreateCategory}
-        onClose={() => setSettingsOpen(false)}
-        onSelectModel={handleSelectModel}
-        onMarkAllBought={handleMarkAllBought}
-        onMarkAllNotBought={handleMarkAllNotBought}
-        onClearCategories={handleClearCategories}
-        onCreateCategory={handleCreateCategory}
-        onRenameCategory={handleRenameCategory}
-        onDeleteCategory={handleDeleteCategory}
-      />
+      {settingsOpen ? (
+        <SettingsSheet
+          locale={locale}
+          online={online}
+          hasItems={data.items.length > 0}
+          activeCount={activeItems.length}
+          archivedCount={archivedItems.length}
+          aiCategorizedCount={aiCategorizedCount}
+          busyBulk={busyBulk}
+          customCategories={customCategories}
+          busyCategoryId={busyCategoryId}
+          busyCreateCategory={busyCreateCategory}
+          onClose={() => setSettingsOpen(false)}
+          onClassify={handleClassify}
+          onMarkAllBought={handleMarkAllBought}
+          onMarkAllNotBought={handleMarkAllNotBought}
+          onClearCategories={handleClearCategories}
+          onCreateCategory={handleCreateCategory}
+          onRenameCategory={handleRenameCategory}
+          onDeleteCategory={handleDeleteCategory}
+          onReorderCategories={handleReorderCategories}
+        />
+      ) : null}
     </div>
   );
 }

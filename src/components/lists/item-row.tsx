@@ -12,6 +12,7 @@ type ItemRowProps = {
   locale: AppLocale;
   item: ListItemRecord;
   customCategories: ListCategoryRecord[];
+  onOpenSettings?: () => void;
   onRename: (itemId: string, name: string) => Promise<void> | void;
   onArchive: (itemId: string) => Promise<void> | void;
   onRestore: (itemId: string) => Promise<void> | void;
@@ -23,6 +24,7 @@ export function ItemRow({
   locale,
   item,
   customCategories,
+  onOpenSettings,
   onRename,
   onArchive,
   onRestore,
@@ -132,10 +134,11 @@ export function ItemRow({
             </button>
           )}
           <CategoryChip
-            item={item}
+            category={item.category}
             locale={locale}
             customCategories={customCategories}
             onPick={(category) => onPickCategory(item.id, category)}
+            onOpenSettings={onOpenSettings}
           />
         </div>
 

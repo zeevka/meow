@@ -31,7 +31,6 @@ export async function POST(request: Request) {
     const updates = targets.map((item) => ({
       id: item.id,
       category: null,
-      customLabel: null,
     }));
 
     const result = await runSessionRpc<unknown[]>(

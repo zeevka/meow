@@ -3,11 +3,6 @@ import { z } from "zod";
 
 import { runSessionRpc } from "@/lib/custom-auth";
 
-const settingsSchema = z.object({
-  action: z.literal("settings"),
-  classifierModel: z.enum(["fast", "smart", "think"]),
-});
-
 const shoppingSchema = z.object({
   action: z.literal("shoppingMode"),
   state: z.enum(["start", "finish"]),
@@ -58,16 +53,6 @@ export async function PATCH(request: Request, { params }: RouteProps) {
   console.log(`[lists/PATCH] id=${id} body=${JSON.stringify(body)}`);
 
   try {
-    if (body && typeof body === "object" && (body as { action?: unknown }).action === "settings") {
-      const parsed = settingsSchema.parse(body);
-      const list = await runSessionRpc("update_list_settings_with_session", {
-        p_list_id: id,
-        p_classifier_model: parsed.classifierModel,
-      });
-
-      return NextResponse.json(list);
-    }
-
     if (
       body &&
       typeof body === "object" &&

@@ -54,7 +54,6 @@ const setCategorySchema = z.object({
   action: z.literal("setCategory"),
   itemId: z.string().uuid(),
   category: z.string().nullable(),
-  customLabel: z.string().max(24).nullable(),
   deviceId: z.string(),
   mutationId: z.string().uuid(),
 });
@@ -132,7 +131,7 @@ export async function POST(request: Request) {
           await runSessionRpc("update_list_item_category_with_session", {
             p_item_id: body.itemId,
             p_category: body.category,
-            p_custom_label: body.customLabel,
+            p_custom_label: null,
             p_device_id: body.deviceId,
             p_mutation_id: body.mutationId,
           }),

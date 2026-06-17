@@ -2,7 +2,7 @@
 
 Pantry Paper is a mobile-first grocery list PWA built with Next.js, Supabase, and Vercel. It supports:
 
-- Magic-link and Google sign-in through Supabase Auth
+- Google sign-in (only) through Supabase native Auth
 - Unlimited personal and shared grocery lists
 - Share-by-link collaboration for signed-in users
 - Realtime multi-device sync with Supabase Realtime
@@ -41,13 +41,10 @@ cp .env.example .env.local
 
 4. Create a Supabase project and enable:
 
-- Email OTP / magic link auth
-- Google auth provider
+- Google auth provider (only — disable Email signups so Google is the sole provider)
 - Realtime
 
-5. Run the SQL migration in the Supabase SQL editor:
-
-File: [supabase/migrations/202605162200_init.sql](/Users/zeevkatz/proj/meow/supabase/migrations/202605162200_init.sql)
+5. Run the SQL migrations in order from [supabase/migrations](/Users/zeevkatz/proj/meow/supabase/migrations), including [202606170000_native_auth_google.sql](/Users/zeevkatz/proj/meow/supabase/migrations/202606170000_native_auth_google.sql), which switches identity from the legacy `app_users` table to Supabase's native `auth.users`.
 
 6. Start the app:
 

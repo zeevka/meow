@@ -1,8 +1,9 @@
 import { redirect } from "next/navigation";
 
-import { AuthPanel } from "@/components/auth/auth-panel";
+import { GoogleSignIn } from "@/components/auth/google-sign-in";
 import { DashboardClient } from "@/components/dashboard/dashboard-client";
 import { fetchDashboardForSession } from "@/lib/custom-auth";
+import { safeRedirectPath } from "@/lib/safe-redirect";
 
 export const dynamic = "force-dynamic";
 
@@ -15,15 +16,16 @@ type PageProps = {
 
 export default async function Home({ searchParams }: PageProps) {
   const params = await searchParams;
+  const nextPath = safeRedirectPath(params.next);
   const payload = await fetchDashboardForSession();
 
   if (!payload) {
     return (
       <main className="page-shell">
         <div className="mx-auto flex min-h-screen w-full max-w-2xl items-center px-5 py-8 sm:px-8">
-          <AuthPanel
+          <GoogleSignIn
             locale="he"
-            nextPath={params.next ?? "/"}
+            nextPath={nextPath}
             initialMessage={params.auth_error ?? null}
           />
         </div>
@@ -31,8 +33,8 @@ export default async function Home({ searchParams }: PageProps) {
     );
   }
 
-  if (params.next) {
-    redirect(params.next);
+  if (nextPath !== "/") {
+    redirect(nextPath);
   }
 
   return <DashboardClient initialData={payload} />;

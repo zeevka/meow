@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Nested .next builds inside Claude Code worktrees aren't covered by the
+    // top-level ".next/**" pattern, which only matches the project root.
+    "**/.next/**",
+    ".claude/**",
   ]),
 ]);
 
