@@ -11,13 +11,17 @@ type RouteProps = {
 export async function GET(_request: Request, { params }: RouteProps) {
   try {
     const { shareSlug } = await params;
-    const data = await fetchListForSession(shareSlug);
+    const result = await fetchListForSession(shareSlug);
 
-    if (!data) {
+    if (result.status === "signed-out") {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    return NextResponse.json(data);
+    if (result.status !== "ok") {
+      return NextResponse.json({ error: "Not found" }, { status: 404 });
+    }
+
+    return NextResponse.json(result.data);
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to load list" },

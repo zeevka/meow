@@ -17,9 +17,9 @@ type PageProps = {
 export default async function Home({ searchParams }: PageProps) {
   const params = await searchParams;
   const nextPath = safeRedirectPath(params.next);
-  const payload = await fetchDashboardForSession();
+  const result = await fetchDashboardForSession();
 
-  if (!payload) {
+  if (result.status !== "ok") {
     return (
       <main className="page-shell">
         <div className="mx-auto flex min-h-screen w-full max-w-2xl items-center px-5 py-8 sm:px-8">
@@ -37,5 +37,5 @@ export default async function Home({ searchParams }: PageProps) {
     redirect(nextPath);
   }
 
-  return <DashboardClient initialData={payload} />;
+  return <DashboardClient initialData={result.data} />;
 }

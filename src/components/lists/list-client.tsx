@@ -10,15 +10,17 @@ import {
   Signal,
   SignalZero,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { CollaboratorChip } from "@/components/lists/collaborator-chip";
 import { Composer } from "@/components/lists/composer";
 import { ItemRow } from "@/components/lists/item-row";
-import { SettingsSheet } from "@/components/lists/settings-sheet";
 import { SortToggle, type SortMode } from "@/components/lists/sort-toggle";
+import { TagFilterBar } from "@/components/lists/tag-filter-bar";
 import { DEFAULT_CUSTOM_CATEGORY_COLOR } from "@/lib/categories";
+import { DEFAULT_TAG_ICON } from "@/lib/tag-icons";
 import {
   addListItem,
   applyOptimisticAdd,
@@ -29,10 +31,14 @@ import {
   classifyListItems,
   clearListItemCategories,
   createListCategory,
+  createListTag,
   reorderListCategories,
+  reorderListTags,
   finishShopping,
   deleteListCategory,
+  deleteListTag,
   renameListCategory,
+  renameListTag,
   deleteListItem,
   fetchListPayloadBySlug,
   listQueryKey,
@@ -40,7 +46,9 @@ import {
   renameList,
   replayOfflineMutation,
   restoreArchivedItem,
+  setItemAmount,
   setItemCategory,
+  setItemTags,
   startShopping,
   updateListItemName,
   updateProfileLocale,
@@ -55,6 +63,11 @@ import { copy, getDirection, type AppLocale } from "@/lib/i18n";
 import { normalizeProductName } from "@/lib/normalize";
 import type { ListCategoryRecord, ListItemRecord, ListPayload, OfflineMutation } from "@/lib/types";
 import { isNetworkLikeError } from "@/lib/utils";
+
+const SettingsSheet = dynamic(
+  () => import("@/components/lists/settings-sheet").then((mod) => mod.SettingsSheet),
+  { ssr: false },
+);
 
 type ListClientProps = {
   initialData: ListPayload;
@@ -77,6 +90,11 @@ export function ListClient({ initialData }: ListClientProps) {
   const [busyShopping, setBusyShopping] = useState<"start" | "finish" | null>(null);
   const [busyCategoryId, setBusyCategoryId] = useState<string | null>(null);
   const [busyCreateCategory, setBusyCreateCategory] = useState(false);
+  const [busyTagId, setBusyTagId] = useState<string | null>(null);
+  const [busyCreateTag, setBusyCreateTag] = useState(false);
+  // Deliberately not persisted: a filter that survives a reload reads as
+  // "my items disappeared".
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [online, setOnline] = useState(
     typeof window === "undefined" ? true : window.navigator.onLine,
   );
@@ -90,14 +108,30 @@ export function ListClient({ initialData }: ListClientProps) {
     queryFn: async () => fetchListPayloadBySlug(initialData.list.share_slug),
     refetchInterval: (query) => {
       const payload = query.state.data as ListPayload | undefined;
-      return payload?.list.shopping_mode_enabled ? 2000 : 5000;
+      return payload?.list.shopping_mode_enabled ? 2000 : 10000;
     },
+    refetchOnWindowFocus: true,
   });
 
   const locale: AppLocale = data.profile?.locale === "he" ? "he" : "en";
   const t = copy[locale];
   const queryKey = listQueryKey(data.list.share_slug);
   const shoppingMode = data.list.shopping_mode_enabled;
+  const customCategories = data.categories ?? [];
+  const tags = useMemo(() => data.tags ?? [], [data.tags]);
+  // A collaborator can delete a tag mid-session; drop it from the filter
+  // rather than silently hiding everything.
+  const activeTagFilter = useMemo(
+    () => tagFilter.filter((id) => tags.some((tag) => tag.id === id)),
+    [tagFilter, tags],
+  );
+  const matchesTagFilter = useCallback(
+    (item: ListItemRecord) =>
+      activeTagFilter.every((id) => (item.tag_ids ?? []).includes(id)),
+    [activeTagFilter],
+  );
+
+  // Unfiltered: these drive duplicate checks and bulk actions.
   const activeItems = data.items.filter((item) => item.status === "active");
   const cartItems = [...data.items]
     .filter((item) => item.status === "in_cart")
@@ -137,7 +171,12 @@ export function ListClient({ initialData }: ListClientProps) {
       item.category != null &&
       item.category_source === "ai",
   ).length;
-  const customCategories = data.categories ?? [];
+
+  // Filtered: what actually renders, and what the section counters report.
+  const visibleActiveItems = displayItems.filter(matchesTagFilter);
+  const visibleCartItems = cartItems.filter(matchesTagFilter);
+  const visibleArchivedItems = archivedItems.filter(matchesTagFilter);
+  const isFiltering = activeTagFilter.length > 0;
 
   useEffect(() => {
     const fromStorage = window.localStorage.getItem(sortStorageKey);
@@ -437,6 +476,8 @@ export function ListClient({ initialData }: ListClientProps) {
           status: "active",
           archived_at: null,
           sort_index: sortIndex,
+          // An item archived by "amount -> 0" has to come back off zero.
+          amount: Math.max(entry.amount ?? 1, 1),
           _optimistic: true,
           _queued: !online,
         })),
@@ -557,6 +598,106 @@ export function ListClient({ initialData }: ListClientProps) {
     );
   }
 
+  async function handleSetTags(itemId: string, tagIds: string[]) {
+    const mutationId = crypto.randomUUID();
+    const deviceId = getDeviceId();
+
+    await runQueuedMutation(
+      (current) =>
+        applyOptimisticItemChange(current, itemId, (item) => ({
+          ...item,
+          tag_ids: tagIds,
+          _optimistic: true,
+          _queued: !online,
+        })),
+      () =>
+        setItemTags({
+          itemId,
+          tagIds,
+          deviceId,
+          mutationId,
+        }),
+      {
+        id: crypto.randomUUID(),
+        shareSlug: data.list.share_slug,
+        kind: "setTags",
+        itemId,
+        tagIds,
+        deviceId,
+        mutationId,
+        createdAt: new Date().toISOString(),
+      },
+    );
+  }
+
+  /**
+   * Amount and status are coupled: 0 means bought. The optimistic reducer here
+   * has to mirror set_list_item_amount_with_session or the row will jump
+   * between sections on the next poll.
+   */
+  async function handleSetAmount(itemId: string, amount: number) {
+    const item = data.items.find((entry) => entry.id === itemId);
+    if (!item || amount < 0) {
+      return;
+    }
+
+    const isReviving = amount > 0 && item.status === "archived";
+
+    if (isReviving) {
+      const duplicateActive = [...activeItems, ...cartItems].find(
+        (entry) =>
+          entry.id !== item.id &&
+          entry.normalized_name === normalizeProductName(item.name),
+      );
+
+      if (duplicateActive) {
+        setNotice(t.alreadyListed);
+        return;
+      }
+    }
+
+    const mutationId = crypto.randomUUID();
+    const deviceId = getDeviceId();
+    const sortIndex = Math.max(0, ...data.items.map((entry) => entry.sort_index)) + 1;
+
+    await runQueuedMutation(
+      (current) =>
+        applyOptimisticItemChange(current, itemId, (entry) => ({
+          ...entry,
+          amount,
+          status: amount === 0 ? "archived" : isReviving ? "active" : entry.status,
+          archived_at:
+            amount === 0
+              ? new Date().toISOString()
+              : isReviving
+              ? null
+              : entry.archived_at,
+          sort_index: isReviving ? sortIndex : entry.sort_index,
+          _optimistic: true,
+          _queued: !online,
+        })),
+      () =>
+        setItemAmount({
+          itemId,
+          amount,
+          sortIndex,
+          deviceId,
+          mutationId,
+        }),
+      {
+        id: crypto.randomUUID(),
+        shareSlug: data.list.share_slug,
+        kind: "setAmount",
+        itemId,
+        amount,
+        sortIndex,
+        deviceId,
+        mutationId,
+        createdAt: new Date().toISOString(),
+      },
+    );
+  }
+
   function mergeCategories(
     existing: ListCategoryRecord[],
     created: ListCategoryRecord[],
@@ -589,7 +730,11 @@ export function ListClient({ initialData }: ListClientProps) {
         return {
           ...base,
           categories,
-          items: base.items.map((item) => itemsById.get(item.id) ?? item),
+          items: base.items.map((item) => {
+            // Server rows come straight off list_items and carry no tag_ids.
+            const next = itemsById.get(item.id);
+            return next ? { ...next, tag_ids: item.tag_ids ?? [] } : item;
+          }),
         };
       });
     } catch (error) {
@@ -784,6 +929,7 @@ export function ListClient({ initialData }: ListClientProps) {
           status: "active",
           archived_at: null,
           sort_index: baseSort + offset,
+          amount: Math.max(item.amount ?? 1, 1),
           _optimistic: true,
         };
       }),
@@ -895,6 +1041,72 @@ export function ListClient({ initialData }: ListClientProps) {
     }
   }
 
+  async function handleCreateTag(label: string, icon: string) {
+    if (busyCreateTag) return;
+    setBusyCreateTag(true);
+    try {
+      await createListTag(data.list.id, {
+        label,
+        icon: icon || DEFAULT_TAG_ICON,
+      });
+      await refetch();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : t.tagError);
+    } finally {
+      setBusyCreateTag(false);
+    }
+  }
+
+  async function handleRenameTag(
+    tagId: string,
+    updates: { label?: string; icon?: string },
+  ) {
+    if (busyTagId !== null) return;
+    setBusyTagId(tagId);
+    try {
+      await renameListTag(data.list.id, tagId, updates);
+      await refetch();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : t.tagError);
+    } finally {
+      setBusyTagId(null);
+    }
+  }
+
+  async function handleDeleteTag(tagId: string) {
+    if (busyTagId !== null) return;
+    setBusyTagId(tagId);
+    try {
+      await deleteListTag(data.list.id, tagId);
+      setTagFilter((current) => current.filter((id) => id !== tagId));
+      await refetch();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : t.tagError);
+    } finally {
+      setBusyTagId(null);
+    }
+  }
+
+  async function handleReorderTags(tagIds: string[]) {
+    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
+    const orderMap = new Map(tagIds.map((id, index) => [id, index]));
+    queryClient.setQueryData<ListPayload>(queryKey, {
+      ...previous,
+      tags: [...(previous.tags ?? [])]
+        .map((tag) => ({
+          ...tag,
+          sort_index: orderMap.get(tag.id) ?? tag.sort_index,
+        }))
+        .sort((left, right) => left.sort_index - right.sort_index),
+    });
+    try {
+      await reorderListTags(data.list.id, tagIds);
+    } catch (error) {
+      queryClient.setQueryData(queryKey, previous);
+      throw error instanceof Error ? error : new Error(t.tagError);
+    }
+  }
+
   function handleSortModeChange(next: SortMode) {
     setSortMode(next);
     window.localStorage.setItem(sortStorageKey, next);
@@ -902,7 +1114,10 @@ export function ListClient({ initialData }: ListClientProps) {
 
   return (
     <div dir={getDirection(locale)} className="page-shell">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-5 py-5 pb-32 sm:px-8">
+      <div
+        className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-5 py-5 sm:px-8"
+        style={{ paddingBottom: "calc(8rem + env(safe-area-inset-bottom))" }}
+      >
         <main className="w-full">
           <section className="paper-panel p-5 sm:p-6">
             <div className="flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
@@ -916,6 +1131,7 @@ export function ListClient({ initialData }: ListClientProps) {
                 <button
                   type="button"
                   className="icon-button"
+                  onPointerEnter={() => void import("@/components/lists/settings-sheet")}
                   onClick={() => setSettingsOpen(true)}
                   aria-label={t.settings}
                 >
@@ -1024,31 +1240,45 @@ export function ListClient({ initialData }: ListClientProps) {
           <section className="mt-4 space-y-4">
             <div className="flex items-center justify-between px-1">
               <h2 className="section-title">{t.activeItems}</h2>
-              <span className="text-sm text-ink/52">{activeItems.length}</span>
+              <span className="text-sm text-ink/52">{visibleActiveItems.length}</span>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 px-1">
               <SortToggle value={sortMode} locale={locale} onChange={handleSortModeChange} />
             </div>
 
-            {activeItems.length === 0 ? (
+            {tags.length > 0 ? (
+              <div className="px-1">
+                <TagFilterBar
+                  tags={tags}
+                  selected={activeTagFilter}
+                  locale={locale}
+                  onChange={setTagFilter}
+                />
+              </div>
+            ) : null}
+
+            {visibleActiveItems.length === 0 ? (
               <div className="paper-panel p-8 text-center text-sm text-ink/64">
-                {t.emptyList}
+                {isFiltering ? t.noItemsForFilter : t.emptyList}
               </div>
             ) : (
               <div className="space-y-3">
-                {displayItems.map((item) => (
+                {visibleActiveItems.map((item) => (
                   <ItemRow
                     key={item.id}
                     locale={locale}
                     item={item}
                     customCategories={customCategories}
+                    tags={tags}
                     onOpenSettings={() => setSettingsOpen(true)}
                     onRename={handleRenameItem}
                     onArchive={handleItemToggle}
                     onRestore={handleRestoreItem}
                     onDelete={handleDeleteItem}
                     onPickCategory={handlePickCategory}
+                    onSetTags={handleSetTags}
+                    onSetAmount={handleSetAmount}
                   />
                 ))}
               </div>
@@ -1063,7 +1293,7 @@ export function ListClient({ initialData }: ListClientProps) {
                 onClick={() => setCartOpen((current) => !current)}
               >
                 <span className="section-title">{t.cartItems}</span>
-                <span className="text-sm text-ink/52">{cartItems.length}</span>
+                <span className="text-sm text-ink/52">{visibleCartItems.length}</span>
               </button>
 
               {cartOpen ? (
@@ -1076,18 +1306,21 @@ export function ListClient({ initialData }: ListClientProps) {
                   >
                     {t.finishShopping}
                   </button>
-                  {cartItems.map((item) => (
+                  {visibleCartItems.map((item) => (
                     <ItemRow
                       key={item.id}
                       locale={locale}
                       item={item}
                       customCategories={customCategories}
+                      tags={tags}
                       onOpenSettings={() => setSettingsOpen(true)}
                       onRename={handleRenameItem}
                       onArchive={handleItemToggle}
                       onRestore={handleRestoreItem}
                       onDelete={handleDeleteItem}
                       onPickCategory={handlePickCategory}
+                      onSetTags={handleSetTags}
+                      onSetAmount={handleSetAmount}
                     />
                   ))}
                 </div>
@@ -1105,26 +1338,31 @@ export function ListClient({ initialData }: ListClientProps) {
                 <Archive className="h-4 w-4 text-olive/70" />
                 <span className="section-title">{t.boughtItems}</span>
               </span>
-              <span className="text-sm text-ink/52">{archivedItems.length}</span>
+              <span className="text-sm text-ink/52">{visibleArchivedItems.length}</span>
             </button>
 
             {archiveOpen ? (
               <div className="space-y-3">
-                {archivedItems.length === 0 ? (
-                  <div className="paper-panel p-6 text-sm text-ink/64">{t.archivedHint}</div>
+                {visibleArchivedItems.length === 0 ? (
+                  <div className="paper-panel p-6 text-sm text-ink/64">
+                    {isFiltering ? t.noItemsForFilter : t.archivedHint}
+                  </div>
                 ) : (
-                  archivedItems.map((item) => (
+                  visibleArchivedItems.map((item) => (
                     <ItemRow
                       key={item.id}
                       locale={locale}
                       item={item}
                       customCategories={customCategories}
+                      tags={tags}
                       onOpenSettings={() => setSettingsOpen(true)}
                       onRename={handleRenameItem}
                       onArchive={handleItemToggle}
                       onRestore={handleRestoreItem}
                       onDelete={handleDeleteItem}
                       onPickCategory={handlePickCategory}
+                      onSetTags={handleSetTags}
+                      onSetAmount={handleSetAmount}
                     />
                   ))
                 )}
@@ -1161,6 +1399,9 @@ export function ListClient({ initialData }: ListClientProps) {
           customCategories={customCategories}
           busyCategoryId={busyCategoryId}
           busyCreateCategory={busyCreateCategory}
+          tags={tags}
+          busyTagId={busyTagId}
+          busyCreateTag={busyCreateTag}
           onClose={() => setSettingsOpen(false)}
           onClassify={handleClassify}
           onMarkAllBought={handleMarkAllBought}
@@ -1170,6 +1411,10 @@ export function ListClient({ initialData }: ListClientProps) {
           onRenameCategory={handleRenameCategory}
           onDeleteCategory={handleDeleteCategory}
           onReorderCategories={handleReorderCategories}
+          onCreateTag={handleCreateTag}
+          onRenameTag={handleRenameTag}
+          onDeleteTag={handleDeleteTag}
+          onReorderTags={handleReorderTags}
         />
       ) : null}
     </div>

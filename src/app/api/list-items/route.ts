@@ -58,6 +58,23 @@ const setCategorySchema = z.object({
   mutationId: z.string().uuid(),
 });
 
+const setTagsSchema = z.object({
+  action: z.literal("setTags"),
+  itemId: z.string().uuid(),
+  tagIds: z.array(z.string().uuid()),
+  deviceId: z.string(),
+  mutationId: z.string().uuid(),
+});
+
+const setAmountSchema = z.object({
+  action: z.literal("setAmount"),
+  itemId: z.string().uuid(),
+  amount: z.number().int().min(0),
+  sortIndex: z.number(),
+  deviceId: z.string(),
+  mutationId: z.string().uuid(),
+});
+
 const schema = z.discriminatedUnion("action", [
   addSchema,
   renameSchema,
@@ -66,6 +83,8 @@ const schema = z.discriminatedUnion("action", [
   restoreSchema,
   deleteSchema,
   setCategorySchema,
+  setTagsSchema,
+  setAmountSchema,
 ]);
 
 export async function POST(request: Request) {
@@ -132,6 +151,25 @@ export async function POST(request: Request) {
             p_item_id: body.itemId,
             p_category: body.category,
             p_custom_label: null,
+            p_device_id: body.deviceId,
+            p_mutation_id: body.mutationId,
+          }),
+        );
+      case "setTags":
+        return NextResponse.json(
+          await runSessionRpc("set_list_item_tags_with_session", {
+            p_item_id: body.itemId,
+            p_tag_ids: body.tagIds,
+            p_device_id: body.deviceId,
+            p_mutation_id: body.mutationId,
+          }),
+        );
+      case "setAmount":
+        return NextResponse.json(
+          await runSessionRpc("set_list_item_amount_with_session", {
+            p_item_id: body.itemId,
+            p_amount: body.amount,
+            p_sort_index: body.sortIndex,
             p_device_id: body.deviceId,
             p_mutation_id: body.mutationId,
           }),

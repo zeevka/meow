@@ -12,6 +12,12 @@ export function SignOutButton() {
     await apiJson("/api/auth/sign-out", {
       method: "POST",
     });
+
+    if ("serviceWorker" in navigator) {
+      const registration = await navigator.serviceWorker.getRegistration();
+      registration?.active?.postMessage({ type: "purge-docs" });
+    }
+
     router.refresh();
   }
 

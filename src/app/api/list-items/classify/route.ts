@@ -210,10 +210,16 @@ export async function POST(request: Request) {
       await request.json(),
     );
 
-    const payload = await fetchListForSession(shareSlug);
-    if (!payload) {
+    const result = await fetchListForSession(shareSlug);
+    if (result.status === "signed-out") {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    if (result.status !== "ok") {
+      return NextResponse.json({ error: "List not found" }, { status: 404 });
+    }
+
+    const payload = result.data;
 
     const items = payload.items.filter((item) => item.deleted_at == null);
     const targets =

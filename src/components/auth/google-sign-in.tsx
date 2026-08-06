@@ -3,7 +3,6 @@
 import { ShoppingBasket } from "lucide-react";
 import { useState } from "react";
 
-import { createClient } from "@/lib/supabase/client";
 import { copy, getDirection, type AppLocale } from "@/lib/i18n";
 
 type GoogleSignInProps = {
@@ -27,6 +26,7 @@ export function GoogleSignIn({
       setPending(true);
       setMessage(null);
 
+      const { createClient } = await import("@/lib/supabase/client");
       const supabase = createClient();
       const { error } = await supabase.auth.signInWithOAuth({
         provider: "google",

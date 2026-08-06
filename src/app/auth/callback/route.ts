@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { logEvent } from "@/lib/log";
 import { createClient } from "@/lib/supabase/server";
 import { safeRedirectPath } from "@/lib/safe-redirect";
 
@@ -31,6 +32,8 @@ export async function GET(request: Request) {
       `${origin}/?auth_error=${encodeURIComponent(syncError.message)}`,
     );
   }
+
+  await logEvent({ supabase, event: "auth.sign_in", ok: true });
 
   return NextResponse.redirect(`${origin}${next}`);
 }

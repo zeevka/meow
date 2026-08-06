@@ -1,85 +1,162 @@
 "use client";
 
 import { Check, PencilLine, Trash2, Undo2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
+import { AmountStepper } from "@/components/lists/amount-stepper";
 import { CategoryChip } from "@/components/lists/category-chip";
-import { copy, type AppLocale } from "@/lib/i18n";
-import type { ListCategoryRecord, ListItemRecord } from "@/lib/types";
+import { TagChips } from "@/components/lists/tag-chips";
+import { copy, getDirection, type AppLocale } from "@/lib/i18n";
+import type { ListCategoryRecord, ListItemRecord, ListTagRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+const SWIPE_AXIS_THRESHOLD = 10;
+const SWIPE_MAX = 88;
+const SWIPE_DELETE_THRESHOLD = 72;
+
+type DragState = {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  axis: "x" | "y" | null;
+};
 
 type ItemRowProps = {
   locale: AppLocale;
   item: ListItemRecord;
   customCategories: ListCategoryRecord[];
+  tags: ListTagRecord[];
   onOpenSettings?: () => void;
   onRename: (itemId: string, name: string) => Promise<void> | void;
   onArchive: (itemId: string) => Promise<void> | void;
   onRestore: (itemId: string) => Promise<void> | void;
   onDelete: (itemId: string) => Promise<void> | void;
   onPickCategory: (itemId: string, category: string | null) => Promise<void> | void;
+  onSetTags: (itemId: string, tagIds: string[]) => Promise<void> | void;
+  onSetAmount: (itemId: string, amount: number) => Promise<void> | void;
 };
 
 export function ItemRow({
   locale,
   item,
   customCategories,
+  tags,
   onOpenSettings,
   onRename,
   onArchive,
   onRestore,
   onDelete,
   onPickCategory,
+  onSetTags,
+  onSetAmount,
 }: ItemRowProps) {
   const t = copy[locale];
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(item.name);
   const [translateX, setTranslateX] = useState(0);
-  const [pointerStart, setPointerStart] = useState<number | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const dragRef = useRef<DragState | null>(null);
 
   const isArchived = item.status === "archived";
   const isInCart = item.status === "in_cart";
   const isUndoState = isArchived || isInCart;
+  const isRtl = getDirection(locale) === "rtl";
 
   return (
     <div className="relative overflow-hidden rounded-[24px]">
       {translateX < 0 ? (
-        <div className="absolute inset-y-0 right-0 flex w-24 items-center justify-center rounded-[24px] bg-tomato text-paper">
+        <div className="absolute inset-y-0 end-0 flex w-24 items-center justify-center rounded-[24px] bg-tomato text-paper">
           <Trash2 className="h-4 w-4" />
         </div>
       ) : null}
 
       <div
         className={cn(
-          "flex items-center gap-3 rounded-[24px] border border-olive/10 bg-white px-4 py-3 transition",
+          "flex items-center gap-3 rounded-[24px] border border-olive/10 bg-white px-4 py-3",
+          !dragging && "transition",
           isArchived && "opacity-80",
           isInCart && "border-herb/18 bg-herb/5",
         )}
-        style={{ transform: `translateX(${translateX}px)` }}
-        onPointerDown={(event) => {
-          if (event.pointerType === "touch") {
-            setPointerStart(event.clientX);
-          }
+        style={{
+          transform: `translateX(${isRtl ? -translateX : translateX}px)`,
+          touchAction: "pan-y",
+          overscrollBehaviorX: "contain",
         }}
-        onPointerMove={(event) => {
-          if (pointerStart === null) {
+        onPointerDown={(event) => {
+          if (event.pointerType !== "touch") {
             return;
           }
 
-          const delta = Math.min(0, event.clientX - pointerStart);
-          setTranslateX(Math.max(delta, -88));
+          dragRef.current = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            axis: null,
+          };
         }}
-        onPointerUp={async () => {
-          if (translateX <= -72) {
+        onPointerMove={(event) => {
+          const drag = dragRef.current;
+          if (!drag || drag.pointerId !== event.pointerId) {
+            return;
+          }
+
+          const dx = event.clientX - drag.startX;
+          const dy = event.clientY - drag.startY;
+
+          if (drag.axis === null) {
+            if (
+              Math.abs(dx) < SWIPE_AXIS_THRESHOLD &&
+              Math.abs(dy) < SWIPE_AXIS_THRESHOLD
+            ) {
+              return;
+            }
+
+            // Commit to whichever axis moved further: horizontal means the
+            // row owns the gesture, vertical means the page scroll does.
+            drag.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+
+            if (drag.axis === "x") {
+              event.currentTarget.setPointerCapture(event.pointerId);
+              setDragging(true);
+            } else {
+              dragRef.current = null;
+              return;
+            }
+          }
+
+          if (drag.axis !== "x") {
+            return;
+          }
+
+          const logicalDelta = isRtl ? -dx : dx;
+          const delta = Math.min(0, logicalDelta);
+          setTranslateX(Math.max(delta, -SWIPE_MAX));
+        }}
+        onPointerUp={async (event) => {
+          const drag = dragRef.current;
+          if (drag?.axis === "x" && event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }
+
+          const shouldDelete = translateX <= -SWIPE_DELETE_THRESHOLD;
+          dragRef.current = null;
+          setDragging(false);
+
+          if (shouldDelete) {
             await onDelete(item.id);
           }
 
           setTranslateX(0);
-          setPointerStart(null);
         }}
-        onPointerCancel={() => {
+        onPointerCancel={(event) => {
+          const drag = dragRef.current;
+          if (drag?.axis === "x" && event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }
+
+          dragRef.current = null;
+          setDragging(false);
           setTranslateX(0);
-          setPointerStart(null);
         }}
       >
         <button
@@ -133,14 +210,29 @@ export function ItemRow({
               ) : null}
             </button>
           )}
-          <CategoryChip
-            category={item.category}
-            locale={locale}
-            customCategories={customCategories}
-            onPick={(category) => onPickCategory(item.id, category)}
-            onOpenSettings={onOpenSettings}
-          />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <CategoryChip
+              category={item.category}
+              locale={locale}
+              customCategories={customCategories}
+              onPick={(category) => onPickCategory(item.id, category)}
+              onOpenSettings={onOpenSettings}
+            />
+            <TagChips
+              tagIds={item.tag_ids ?? []}
+              locale={locale}
+              tags={tags}
+              onSetTags={(tagIds) => onSetTags(item.id, tagIds)}
+              onOpenSettings={onOpenSettings}
+            />
+          </div>
         </div>
+
+        <AmountStepper
+          amount={item.amount ?? 1}
+          locale={locale}
+          onChange={(amount) => onSetAmount(item.id, amount)}
+        />
 
         <div className="hidden items-center gap-2 sm:flex">
           <button

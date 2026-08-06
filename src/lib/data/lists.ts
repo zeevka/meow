@@ -5,6 +5,7 @@ import type {
   ListItemRecord,
   ListPayload,
   ListRecord,
+  ListTagRecord,
   OfflineMutation,
   ProfileRecord,
 } from "@/lib/types";
@@ -197,6 +198,37 @@ export async function setItemCategory(params: {
   });
 }
 
+export async function setItemTags(params: {
+  itemId: string;
+  tagIds: string[];
+  deviceId: string;
+  mutationId: string;
+}) {
+  return apiJson<ListItemRecord>("/api/list-items", {
+    method: "POST",
+    body: JSON.stringify({
+      action: "setTags",
+      ...params,
+    }),
+  });
+}
+
+export async function setItemAmount(params: {
+  itemId: string;
+  amount: number;
+  sortIndex: number;
+  deviceId: string;
+  mutationId: string;
+}) {
+  return apiJson<ListItemRecord>("/api/list-items", {
+    method: "POST",
+    body: JSON.stringify({
+      action: "setAmount",
+      ...params,
+    }),
+  });
+}
+
 export async function createListCategory(
   listId: string,
   params: { label: string; color: string },
@@ -248,6 +280,40 @@ export async function reorderListCategories(listId: string, categoryIds: string[
   return apiJson<{ ok: true }>(`/api/lists/${listId}/categories/reorder`, {
     method: "POST",
     body: JSON.stringify({ categoryIds }),
+  });
+}
+
+export async function createListTag(
+  listId: string,
+  params: { label: string; icon: string },
+) {
+  return apiJson<ListTagRecord>(`/api/lists/${listId}/tags`, {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export async function renameListTag(
+  listId: string,
+  tagId: string,
+  params: { label?: string; icon?: string },
+) {
+  return apiJson<ListTagRecord>(`/api/lists/${listId}/tags/${tagId}`, {
+    method: "PATCH",
+    body: JSON.stringify(params),
+  });
+}
+
+export async function deleteListTag(listId: string, tagId: string) {
+  return apiJson<{ id: string }>(`/api/lists/${listId}/tags/${tagId}`, {
+    method: "DELETE",
+  });
+}
+
+export async function reorderListTags(listId: string, tagIds: string[]) {
+  return apiJson<{ ok: true }>(`/api/lists/${listId}/tags/reorder`, {
+    method: "POST",
+    body: JSON.stringify({ tagIds }),
   });
 }
 
@@ -309,6 +375,21 @@ export async function replayOfflineMutation(mutation: OfflineMutation) {
         deviceId: mutation.deviceId,
         mutationId: mutation.mutationId,
       });
+    case "setTags":
+      return setItemTags({
+        itemId: mutation.itemId,
+        tagIds: mutation.tagIds,
+        deviceId: mutation.deviceId,
+        mutationId: mutation.mutationId,
+      });
+    case "setAmount":
+      return setItemAmount({
+        itemId: mutation.itemId,
+        amount: mutation.amount,
+        sortIndex: mutation.sortIndex,
+        deviceId: mutation.deviceId,
+        mutationId: mutation.mutationId,
+      });
   }
 }
 
@@ -332,6 +413,8 @@ export function applyOptimisticAdd(
     normalized_name: normalizeProductName(params.name),
     category: null,
     category_source: null,
+    tag_ids: [],
+    amount: 1,
     status: "active",
     sort_index: params.sortIndex,
     created_by: params.viewerId,

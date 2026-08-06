@@ -11,10 +11,16 @@ export async function POST(request: Request) {
   try {
     const { shareSlug } = requestSchema.parse(await request.json());
 
-    const payload = await fetchListForSession(shareSlug);
-    if (!payload) {
+    const result = await fetchListForSession(shareSlug);
+    if (result.status === "signed-out") {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    if (result.status !== "ok") {
+      return NextResponse.json({ error: "List not found" }, { status: 404 });
+    }
+
+    const payload = result.data;
 
     const targets = payload.items.filter(
       (item) =>
@@ -33,7 +39,7 @@ export async function POST(request: Request) {
       category: null,
     }));
 
-    const result = await runSessionRpc<unknown[]>(
+    const updated = await runSessionRpc<unknown[]>(
       "bulk_update_list_item_categories_with_session",
       {
         p_list_id: payload.list.id,
@@ -44,7 +50,7 @@ export async function POST(request: Request) {
       },
     );
 
-    return NextResponse.json({ updated: result ?? [] });
+    return NextResponse.json({ updated: updated ?? [] });
   } catch (error) {
     console.error("[clear-categories] handler error:", error);
     return NextResponse.json(
