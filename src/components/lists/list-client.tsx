@@ -796,7 +796,7 @@ export function ListClient({ initialData }: ListClientProps) {
   }
 
   async function handleFinishShopping() {
-    if (!shoppingMode || busyShopping !== null) {
+    if ((!shoppingMode && cartItems.length === 0) || busyShopping !== null) {
       return;
     }
 
