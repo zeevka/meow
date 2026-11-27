@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { CollaboratorChip } from "@/components/lists/collaborator-chip";
 import { Composer } from "@/components/lists/composer";
+import { DeleteItemDialog } from "@/components/lists/delete-item-dialog";
 import { ItemRow } from "@/components/lists/item-row";
 import { SortToggle, type SortMode } from "@/components/lists/sort-toggle";
 import { TagFilterBar } from "@/components/lists/tag-filter-bar";
@@ -86,6 +87,7 @@ export function ListClient({ initialData }: ListClientProps) {
   const [sortMode, setSortMode] = useState<SortMode>("time");
   const [busyClassify, setBusyClassify] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [itemToDelete, setItemToDelete] = useState<Pick<ListItemRecord, "id" | "name"> | null>(null);
   const [busyBulk, setBusyBulk] = useState<"archive" | "restore" | "clear" | null>(null);
   const [busyShopping, setBusyShopping] = useState<"start" | "finish" | null>(null);
   const [busyCategoryId, setBusyCategoryId] = useState<string | null>(null);
@@ -499,6 +501,11 @@ export function ListClient({ initialData }: ListClientProps) {
         createdAt: new Date().toISOString(),
       },
     );
+  }
+
+  function requestDeleteItem(itemId: string) {
+    const item = data.items.find((current) => current.id === itemId);
+    if (item) setItemToDelete({ id: item.id, name: item.name });
   }
 
   async function handleDeleteItem(itemId: string) {
@@ -1275,7 +1282,7 @@ export function ListClient({ initialData }: ListClientProps) {
                     onRename={handleRenameItem}
                     onArchive={handleItemToggle}
                     onRestore={handleRestoreItem}
-                    onDelete={handleDeleteItem}
+                    onDelete={requestDeleteItem}
                     onPickCategory={handlePickCategory}
                     onSetTags={handleSetTags}
                     onSetAmount={handleSetAmount}
@@ -1317,7 +1324,7 @@ export function ListClient({ initialData }: ListClientProps) {
                       onRename={handleRenameItem}
                       onArchive={handleItemToggle}
                       onRestore={handleRestoreItem}
-                      onDelete={handleDeleteItem}
+                      onDelete={requestDeleteItem}
                       onPickCategory={handlePickCategory}
                       onSetTags={handleSetTags}
                       onSetAmount={handleSetAmount}
@@ -1359,7 +1366,7 @@ export function ListClient({ initialData }: ListClientProps) {
                       onRename={handleRenameItem}
                       onArchive={handleItemToggle}
                       onRestore={handleRestoreItem}
-                      onDelete={handleDeleteItem}
+                      onDelete={requestDeleteItem}
                       onPickCategory={handlePickCategory}
                       onSetTags={handleSetTags}
                       onSetAmount={handleSetAmount}
@@ -1386,6 +1393,15 @@ export function ListClient({ initialData }: ListClientProps) {
           ) : null}
         </main>
       </div>
+
+      {itemToDelete ? (
+        <DeleteItemDialog
+          locale={locale}
+          itemName={itemToDelete.name}
+          onClose={() => setItemToDelete(null)}
+          onConfirm={() => handleDeleteItem(itemToDelete.id)}
+        />
+      ) : null}
 
       {settingsOpen ? (
         <SettingsSheet

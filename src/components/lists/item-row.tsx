@@ -132,7 +132,7 @@ export function ItemRow({
           const delta = Math.min(0, logicalDelta);
           setTranslateX(Math.max(delta, -SWIPE_MAX));
         }}
-        onPointerUp={async (event) => {
+        onPointerUp={(event) => {
           const drag = dragRef.current;
           if (drag?.axis === "x" && event.currentTarget.hasPointerCapture(event.pointerId)) {
             event.currentTarget.releasePointerCapture(event.pointerId);
@@ -141,12 +141,11 @@ export function ItemRow({
           const shouldDelete = translateX <= -SWIPE_DELETE_THRESHOLD;
           dragRef.current = null;
           setDragging(false);
+          setTranslateX(0);
 
           if (shouldDelete) {
-            await onDelete(item.id);
+            void onDelete(item.id);
           }
-
-          setTranslateX(0);
         }}
         onPointerCancel={(event) => {
           const drag = dragRef.current;
@@ -163,7 +162,7 @@ export function ItemRow({
           type="button"
           onClick={() => (isUndoState ? onRestore(item.id) : onArchive(item.id))}
           className={cn(
-            "flex h-11 w-11 items-center justify-center rounded-full border transition",
+            "flex h-11 w-11 shrink-0 items-center justify-center rounded-full border transition",
             isArchived
               ? "border-herb/25 bg-herb/10 text-herb"
               : isInCart
@@ -198,7 +197,7 @@ export function ItemRow({
             >
               <p
                 className={cn(
-                  "truncate text-base text-ink transition",
+                  "text-base whitespace-normal text-ink transition [overflow-wrap:anywhere]",
                   isArchived && "text-ink/50 line-through",
                   isInCart && "text-ink/70 line-through",
                 )}
@@ -234,7 +233,7 @@ export function ItemRow({
           onChange={(amount) => onSetAmount(item.id, amount)}
         />
 
-        <div className="hidden items-center gap-2 sm:flex">
+        <div className="hidden shrink-0 items-center gap-2 sm:flex">
           <button
             type="button"
             className="icon-button"
