@@ -61,6 +61,16 @@ Open [http://localhost:3000](http://localhost:3000).
 - Item writes go through RPC functions so optimistic updates, offline replay, and realtime reconciliation all share the same mutation contract.
 - RLS allows members to read and edit only the lists they belong to.
 
+## Database Keep-Alive
+
+`GET /api/keep-alive` is public and runs an uncached, read-only database query.
+It returns `200` with `{ "ok": true }` when the query succeeds, or `503` with
+`{ "ok": false }` when the database is unavailable or the query times out.
+Point an external scheduler or uptime monitor at this endpoint a few times daily
+to generate database activity even when the app is idle, following
+[Supabase's activity guidance](https://supabase.com/docs/guides/platform/free-project-pausing).
+The endpoint does not schedule itself.
+
 ## Quality Checks
 
 ```bash
