@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 
 const renameSchema = z
@@ -29,11 +30,7 @@ export async function PATCH(request: Request, { params }: RouteProps) {
 
     return NextResponse.json(updated);
   } catch (error) {
-    console.error("[lists/categories PATCH] failed:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to update category" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to update category");
   }
 }
 
@@ -47,10 +44,6 @@ export async function DELETE(_request: Request, { params }: RouteProps) {
 
     return NextResponse.json({ id: deletedId });
   } catch (error) {
-    console.error("[lists/categories DELETE] failed:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to delete category" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to delete category");
   }
 }

@@ -1,21 +1,25 @@
 import { apiJson } from "@/lib/http";
-import { normalizeProductName } from "@/lib/normalize";
 import type {
   ListCategoryRecord,
   ListItemRecord,
+  ListMutation,
   ListPayload,
   ListRecord,
   ListTagRecord,
-  OfflineMutation,
   ProfileRecord,
 } from "@/lib/types";
 
 export const listQueryKey = (shareSlug: string) => ["list", shareSlug] as const;
 export const dashboardQueryKey = ["dashboard"] as const;
 
-export async function fetchListPayloadBySlug(shareSlug: string): Promise<ListPayload> {
-  return apiJson<ListPayload>(`/api/lists/by-slug/${shareSlug}`, {
+export async function fetchListPayloadBySlug(
+  shareSlug: string,
+  signal?: AbortSignal,
+): Promise<ListPayload> {
+  return apiJson<ListPayload>(`/api/lists/by-slug/${encodeURIComponent(shareSlug)}`, {
     method: "GET",
+    signal,
+    timeoutMs: 20_000,
   });
 }
 
@@ -273,6 +277,8 @@ export async function classifyListItems(
   }>("/api/list-items/classify", {
     method: "POST",
     body: JSON.stringify({ shareSlug, ...options }),
+    // The model call can legitimately take a while.
+    timeoutMs: 90_000,
   });
 }
 
@@ -317,7 +323,12 @@ export async function reorderListTags(listId: string, tagIds: string[]) {
   });
 }
 
-export async function replayOfflineMutation(mutation: OfflineMutation) {
+/**
+ * Sends one outbox entry to the server. Every endpoint used here is
+ * idempotent for a given mutation, so the outbox may resend after an
+ * ambiguous failure (timeout, dropped response) without side effects.
+ */
+export async function sendListMutation(mutation: ListMutation): Promise<unknown> {
   switch (mutation.kind) {
     case "add":
       return addListItem({
@@ -390,62 +401,21 @@ export async function replayOfflineMutation(mutation: OfflineMutation) {
         deviceId: mutation.deviceId,
         mutationId: mutation.mutationId,
       });
+    case "archiveAll":
+      return bulkArchiveActiveItems({
+        listId: mutation.listId,
+        deviceId: mutation.deviceId,
+        mutationId: mutation.mutationId,
+      });
+    case "restoreAll":
+      return bulkRestoreArchivedItems({
+        listId: mutation.listId,
+        deviceId: mutation.deviceId,
+        mutationId: mutation.mutationId,
+      });
+    case "renameList":
+      return renameList(mutation.listId, mutation.title);
+    case "clearAiCategories":
+      return clearListItemCategories(mutation.shareSlug);
   }
-}
-
-export function applyOptimisticAdd(
-  payload: ListPayload,
-  params: {
-    itemId: string;
-    name: string;
-    sortIndex: number;
-    viewerId: string;
-    mutationId: string;
-    deviceId: string;
-    queued: boolean;
-  },
-) {
-  const now = new Date().toISOString();
-  const nextItem: ListItemRecord = {
-    id: params.itemId,
-    list_id: payload.list.id,
-    name: params.name,
-    normalized_name: normalizeProductName(params.name),
-    category: null,
-    category_source: null,
-    tag_ids: [],
-    amount: 1,
-    status: "active",
-    sort_index: params.sortIndex,
-    created_by: params.viewerId,
-    updated_by: params.viewerId,
-    archived_at: null,
-    deleted_at: null,
-    created_at: now,
-    updated_at: now,
-    last_mutation_id: params.mutationId,
-    last_mutation_device_id: params.deviceId,
-    _optimistic: true,
-    _queued: params.queued,
-  };
-
-  return {
-    ...payload,
-    items: [...payload.items, nextItem].sort(
-      (left, right) => left.sort_index - right.sort_index,
-    ),
-  };
-}
-
-export function applyOptimisticItemChange(
-  payload: ListPayload,
-  itemId: string,
-  updater: (item: ListItemRecord) => ListItemRecord | null,
-) {
-  return {
-    ...payload,
-    items: payload.items
-      .map((item) => (item.id === itemId ? updater(item) : item))
-      .filter(Boolean) as ListItemRecord[],
-  };
 }

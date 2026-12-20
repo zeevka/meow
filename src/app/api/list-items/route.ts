@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse, isPrimaryKeyReplay } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 
 const addSchema = z.object({
@@ -93,16 +94,26 @@ export async function POST(request: Request) {
 
     switch (body.action) {
       case "add":
-        return NextResponse.json(
-          await runSessionRpc("add_list_item_with_session", {
-            p_list_id: body.listId,
-            p_item_id: body.itemId,
-            p_name: body.name,
-            p_sort_index: body.sortIndex,
-            p_device_id: body.deviceId,
-            p_mutation_id: body.mutationId,
-          }),
-        );
+        try {
+          return NextResponse.json(
+            await runSessionRpc("add_list_item_with_session", {
+              p_list_id: body.listId,
+              p_item_id: body.itemId,
+              p_name: body.name,
+              p_sort_index: body.sortIndex,
+              p_device_id: body.deviceId,
+              p_mutation_id: body.mutationId,
+            }),
+          );
+        } catch (error) {
+          // The item id is generated on the device, so a primary-key clash
+          // means this exact add already landed and its response was lost
+          // on the way back. The retry has nothing left to do.
+          if (isPrimaryKeyReplay(error, "list_items_pkey")) {
+            return NextResponse.json({ id: body.itemId, replayed: true });
+          }
+          throw error;
+        }
       case "rename":
         return NextResponse.json(
           await runSessionRpc("update_list_item_name_with_session", {
@@ -176,9 +187,6 @@ export async function POST(request: Request) {
         );
     }
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to update item" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to update item");
   }
 }

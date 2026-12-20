@@ -56,8 +56,12 @@ export type ListItemRecord = {
   updated_at: string;
   last_mutation_id: string | null;
   last_mutation_device_id: string | null;
-  _queued?: boolean;
-  _optimistic?: boolean;
+  /**
+   * Client-only: set on the rendered copy when this device has a change to
+   * the item that the server has not acknowledged yet. "waiting" means the
+   * last attempt failed (offline, bad signal) and it will be retried.
+   */
+  _sync?: "saving" | "waiting";
 };
 
 export type DashboardListRecord = ListRecord & {
@@ -102,6 +106,17 @@ export type ListPayload = {
   items: ListItemRecord[];
   categories: ListCategoryRecord[];
   tags: ListTagRecord[];
+  /**
+   * Server clock, taken just before the database read. Lets the client tell
+   * which of two snapshots (server-rendered vs cached) is newer.
+   */
+  fetched_at?: string;
+  /**
+   * Client clock when this device started the request that produced the
+   * snapshot. Any change this device got acknowledged before that moment is
+   * already contained in it. Absent on server-rendered data.
+   */
+  _requestedAt?: number;
 };
 
 export type OfflineMutation =
@@ -201,4 +216,37 @@ export type OfflineMutation =
       deviceId: string;
       mutationId: string;
       createdAt: string;
+    }
+  | {
+      id: string;
+      shareSlug: string;
+      kind: "archiveAll" | "restoreAll";
+      listId: string;
+      deviceId: string;
+      mutationId: string;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      shareSlug: string;
+      kind: "renameList";
+      listId: string;
+      title: string;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      shareSlug: string;
+      kind: "clearAiCategories";
+      createdAt: string;
     };
+
+/** Every mutation that goes through the per-list outbox. */
+export type ListMutation = OfflineMutation;
+
+/** A mutation as the caller describes it; the outbox fills in id/createdAt. */
+export type ListMutationInput = ListMutation extends infer M
+  ? M extends ListMutation
+    ? Omit<M, "id" | "createdAt" | "shareSlug">
+    : never
+  : never;

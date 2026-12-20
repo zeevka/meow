@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 import { TAG_ICON_KEYS } from "@/lib/tag-icons";
 
@@ -30,11 +31,7 @@ export async function PATCH(request: Request, { params }: RouteProps) {
 
     return NextResponse.json(updated);
   } catch (error) {
-    console.error("[lists/tags PATCH] failed:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to update tag" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to update tag");
   }
 }
 
@@ -48,10 +45,6 @@ export async function DELETE(_request: Request, { params }: RouteProps) {
 
     return NextResponse.json({ id: deletedId });
   } catch (error) {
-    console.error("[lists/tags DELETE] failed:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to delete tag" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to delete tag");
   }
 }

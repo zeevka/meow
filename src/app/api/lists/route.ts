@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 
 const schema = z.object({
@@ -18,10 +19,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json(list);
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to create list" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to create list");
   }
 }
 

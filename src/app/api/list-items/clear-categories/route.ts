@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { fetchListForSession, runSessionRpc } from "@/lib/custom-auth";
 
 const requestSchema = z.object({
@@ -52,10 +53,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ updated: updated ?? [] });
   } catch (error) {
-    console.error("[clear-categories] handler error:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to clear categories" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to clear categories");
   }
 }

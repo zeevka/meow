@@ -5,10 +5,11 @@ import {
   type Persister,
 } from "@tanstack/react-query-persist-client";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { createIDBPersister } from "@/lib/idb-persister";
 import { makeQueryClient } from "@/lib/query-client";
+import { resumeStoredOutboxes } from "@/lib/sync/list-sync";
 
 export function Providers({ children }: { children: React.ReactNode }) {
   const [queryClient] = useState(() => makeQueryClient());
@@ -19,6 +20,13 @@ export function Providers({ children }: { children: React.ReactNode }) {
 
     return createIDBPersister();
   });
+
+  useEffect(() => {
+    // Changes saved on this device by an earlier visit (made offline, or
+    // the app was closed mid-save) start sending now, whichever page the
+    // app opened on.
+    resumeStoredOutboxes();
+  }, []);
 
   if (!persister) {
     return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
@@ -40,4 +48,3 @@ export function Providers({ children }: { children: React.ReactNode }) {
     </PersistQueryClientProvider>
   );
 }
-

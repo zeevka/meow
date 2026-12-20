@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { fetchListForSession, runSessionRpc } from "@/lib/custom-auth";
 import type { ListCategoryRecord, ListItemRecord } from "@/lib/types";
 
@@ -341,9 +342,9 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     console.error("[classify] handler error:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : describeError(error) },
-      { status: 400 },
-    );
+    if (error instanceof Error) {
+      return errorResponse(error, "Unable to classify items");
+    }
+    return NextResponse.json({ error: describeError(error) }, { status: 502 });
   }
 }

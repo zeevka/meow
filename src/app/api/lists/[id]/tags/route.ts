@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 import { TAG_ICON_KEYS } from "@/lib/tag-icons";
 
@@ -26,10 +27,6 @@ export async function POST(request: Request, { params }: RouteProps) {
 
     return NextResponse.json(created);
   } catch (error) {
-    console.error("[lists/tags POST] failed:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to create tag" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to create tag");
   }
 }

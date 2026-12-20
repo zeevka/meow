@@ -114,6 +114,18 @@ export const copy = {
     amountLabel: "Amount",
     amountIncrease: "Increase amount",
     amountDecrease: "Decrease amount",
+    syncAllSaved: "All changes saved",
+    syncSaving: "Saving…",
+    syncOffline: "Offline",
+    syncWaitingOne: "1 change will sync automatically",
+    syncWaitingMany: "{n} changes will sync automatically",
+    syncRetrying: "Weak connection, retrying",
+    syncReconnecting: "Reconnecting…",
+    syncSignedOut: "Signed out. Sign in again to sync",
+    syncRejectedItem: "Couldn't save the change to “{name}”: {reason}",
+    syncRejected: "A change couldn't be saved: {reason}",
+    markedInCart: "In the cart",
+    markedBought: "Bought",
   },
   he: {
     appName: "MEOW",
@@ -226,8 +238,27 @@ export const copy = {
     amountLabel: "כמות",
     amountIncrease: "הגדלת כמות",
     amountDecrease: "הקטנת כמות",
+    syncAllSaved: "כל השינויים נשמרו",
+    syncSaving: "שומר…",
+    syncOffline: "אין חיבור",
+    syncWaitingOne: "שינוי אחד יסונכרן אוטומטית",
+    syncWaitingMany: "{n} שינויים יסונכרנו אוטומטית",
+    syncRetrying: "חיבור חלש, מנסה שוב",
+    syncReconnecting: "מתחבר מחדש…",
+    syncSignedOut: "התנתקת. התחברו שוב כדי לסנכרן",
+    syncRejectedItem: "לא הצלחנו לשמור את השינוי ב„{name}”: {reason}",
+    syncRejected: "שינוי אחד לא נשמר: {reason}",
+    markedInCart: "בעגלה",
+    markedBought: "נקנה",
   },
 } as const satisfies Record<AppLocale, Record<string, string>>;
+
+/** Fills {placeholders} in a copy string. */
+export function format(template: string, values: Record<string, string | number>) {
+  return template.replace(/\{(\w+)\}/g, (match, key: string) =>
+    key in values ? String(values[key]) : match,
+  );
+}
 
 export function getDirection(locale: AppLocale) {
   return locale === "he" ? "rtl" : "ltr";
