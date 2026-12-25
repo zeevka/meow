@@ -1,69 +1,57 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  Archive,
-  ArrowLeft,
-  Copy,
-  LoaderCircle,
-  Settings,
-  Signal,
-  SignalZero,
-} from "lucide-react";
+import { Archive, ArrowLeft, Copy, Settings } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { CollaboratorChip } from "@/components/lists/collaborator-chip";
 import { Composer } from "@/components/lists/composer";
 import { DeleteItemDialog } from "@/components/lists/delete-item-dialog";
 import { ItemRow } from "@/components/lists/item-row";
 import { SortToggle, type SortMode } from "@/components/lists/sort-toggle";
+import { SyncStatus } from "@/components/lists/sync-status";
 import { TagFilterBar } from "@/components/lists/tag-filter-bar";
 import { DEFAULT_CUSTOM_CATEGORY_COLOR } from "@/lib/categories";
-import { DEFAULT_TAG_ICON } from "@/lib/tag-icons";
 import {
-  addListItem,
-  applyOptimisticAdd,
-  applyOptimisticItemChange,
-  archiveListItem,
-  bulkArchiveActiveItems,
-  bulkRestoreArchivedItems,
   classifyListItems,
-  clearListItemCategories,
   createListCategory,
   createListTag,
-  reorderListCategories,
-  reorderListTags,
-  finishShopping,
   deleteListCategory,
   deleteListTag,
-  renameListCategory,
-  renameListTag,
-  deleteListItem,
   fetchListPayloadBySlug,
   listQueryKey,
-  markItemInCart,
-  renameList,
-  replayOfflineMutation,
-  restoreArchivedItem,
-  setItemAmount,
-  setItemCategory,
-  setItemTags,
-  startShopping,
-  updateListItemName,
+  renameListCategory,
+  renameListTag,
+  reorderListCategories,
+  reorderListTags,
   updateProfileLocale,
 } from "@/lib/data/lists";
-import {
-  enqueueOfflineMutation,
-  getDeviceId,
-  readOfflineQueue,
-  removeOfflineMutation,
-} from "@/lib/offline-queue";
-import { copy, getDirection, type AppLocale } from "@/lib/i18n";
+import { copy, format, getDirection, type AppLocale } from "@/lib/i18n";
 import { normalizeProductName } from "@/lib/normalize";
-import type { ListCategoryRecord, ListItemRecord, ListPayload, OfflineMutation } from "@/lib/types";
-import { isNetworkLikeError } from "@/lib/utils";
+import { getDeviceId } from "@/lib/device-id";
+import { syncNow } from "@/lib/sync/clock";
+import { EMPTY_SYNC_SNAPSHOT, type SyncEvent } from "@/lib/sync/engine";
+import { getListSync } from "@/lib/sync/list-sync";
+import { applyOutbox } from "@/lib/sync/outbox";
+import { useListRealtime } from "@/lib/sync/realtime";
+import { mutationItemId } from "@/lib/sync/reducers";
+import { DEFAULT_TAG_ICON } from "@/lib/tag-icons";
+import type {
+  ListCategoryRecord,
+  ListItemRecord,
+  ListMutationInput,
+  ListPayload,
+} from "@/lib/types";
 
 const SettingsSheet = dynamic(
   () => import("@/components/lists/settings-sheet").then((mod) => mod.SettingsSheet),
@@ -76,8 +64,55 @@ type ListClientProps = {
 
 const sortStorageKey = "pantry-sort-mode";
 
+/** How long a just-checked item stays in place before it moves. */
+const SETTLE_MS = 900;
+
+const POLL_SHOPPING_MS = 2_000;
+const POLL_IDLE_MS = 10_000;
+
+const noopSubscribe = () => () => {};
+const emptySyncSnapshot = () => EMPTY_SYNC_SNAPSHOT;
+
+function subscribeOnline(callback: () => void) {
+  window.addEventListener("online", callback);
+  window.addEventListener("offline", callback);
+  return () => {
+    window.removeEventListener("online", callback);
+    window.removeEventListener("offline", callback);
+  };
+}
+
+function snapshotTime(payload: ListPayload | undefined) {
+  const time = payload?.fetched_at ? Date.parse(payload.fetched_at) : Number.NaN;
+  return Number.isNaN(time) ? 0 : time;
+}
+
+function nextSortIndex(items: ListItemRecord[]) {
+  return Math.max(0, ...items.map((item) => item.sort_index)) + 1;
+}
+
 export function ListClient({ initialData }: ListClientProps) {
   const queryClient = useQueryClient();
+  const shareSlug = initialData.list.share_slug;
+  const queryKey = useMemo(() => listQueryKey(shareSlug), [shareSlug]);
+
+  // The sync engine lives outside React (one per list, for the whole page
+  // lifetime) so changes keep syncing after this screen unmounts.
+  const engine = useMemo(
+    () => (typeof window === "undefined" ? null : getListSync(shareSlug)),
+    [shareSlug],
+  );
+  const sync = useSyncExternalStore(
+    engine?.subscribe ?? noopSubscribe,
+    engine?.getSnapshot ?? emptySyncSnapshot,
+    emptySyncSnapshot,
+  );
+  const online = useSyncExternalStore(
+    subscribeOnline,
+    () => window.navigator.onLine,
+    () => true,
+  );
+
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -88,39 +123,141 @@ export function ListClient({ initialData }: ListClientProps) {
   const [busyClassify, setBusyClassify] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [itemToDelete, setItemToDelete] = useState<Pick<ListItemRecord, "id" | "name"> | null>(null);
-  const [busyBulk, setBusyBulk] = useState<"archive" | "restore" | "clear" | null>(null);
-  const [busyShopping, setBusyShopping] = useState<"start" | "finish" | null>(null);
   const [busyCategoryId, setBusyCategoryId] = useState<string | null>(null);
   const [busyCreateCategory, setBusyCreateCategory] = useState(false);
   const [busyTagId, setBusyTagId] = useState<string | null>(null);
   const [busyCreateTag, setBusyCreateTag] = useState(false);
+  const [settling, setSettling] = useState<ReadonlySet<string>>(() => new Set());
+  const settleTimers = useRef(new Map<string, number>());
   // Deliberately not persisted: a filter that survives a reload reads as
   // "my items disappeared".
   const [tagFilter, setTagFilter] = useState<string[]>([]);
-  const [online, setOnline] = useState(
-    typeof window === "undefined" ? true : window.navigator.onLine,
-  );
-  const [pendingCount, setPendingCount] = useState(
-    readOfflineQueue(initialData.list.share_slug).length,
+
+  /**
+   * Writes that do not go through the outbox (settings: categories, tags,
+   * AI, language) hold this fence while in flight. A list snapshot whose
+   * request started before the write finished may not contain it, so it is
+   * discarded instead of briefly undoing the write on screen.
+   */
+  const fenceRef = useRef({ inflight: 0, releasedAt: 0 });
+  const shoppingModeRef = useRef(initialData.list.shopping_mode_enabled);
+
+  const { data: cached, refetch, isError: readFailing } = useQuery({
+    queryKey,
+    initialData,
+    // The server-rendered snapshot counts as stale: fetch right after mount,
+    // and let a newer cached copy (IndexedDB) win over it, see `server`.
+    initialDataUpdatedAt: 0,
+    queryFn: async ({ signal }) => {
+      const requestedAt = syncNow();
+      const payload = await fetchListPayloadBySlug(shareSlug, signal);
+      engine?.notifyHealthyRead();
+
+      const fence = fenceRef.current;
+      if (fence.inflight > 0 || requestedAt <= fence.releasedAt) {
+        const current = queryClient.getQueryData<ListPayload>(queryKey);
+        if (current) {
+          return current;
+        }
+      }
+
+      return { ...payload, _requestedAt: requestedAt };
+    },
+    refetchInterval: () => (shoppingModeRef.current ? POLL_SHOPPING_MS : POLL_IDLE_MS),
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+
+  // Newest server snapshot available: what the server rendered for this
+  // visit, or what this device fetched/cached, whichever was read later.
+  const server = useMemo(() => {
+    if (!cached || cached === initialData) {
+      return cached ?? initialData;
+    }
+    return snapshotTime(cached) >= snapshotTime(initialData) ? cached : initialData;
+  }, [cached, initialData]);
+
+  // What the user sees: the server snapshot plus every change of theirs it
+  // does not contain yet. A slow or stale response can therefore never
+  // flip an item back, whatever order responses arrive in.
+  const data = useMemo(
+    () => applyOutbox(server, sync.entries, { stalled: sync.stalled || !online }),
+    [server, sync.entries, sync.stalled, online],
   );
 
-  const { data, refetch, isFetching } = useQuery({
-    queryKey: listQueryKey(initialData.list.share_slug),
-    initialData,
-    queryFn: async () => fetchListPayloadBySlug(initialData.list.share_slug),
-    refetchInterval: (query) => {
-      const payload = query.state.data as ListPayload | undefined;
-      return payload?.list.shopping_mode_enabled ? 2000 : 10000;
-    },
-    refetchOnWindowFocus: true,
-  });
+  // Only snapshots this device requested carry `_requestedAt`, so only they
+  // can retire acknowledged changes. That stays valid when the server render
+  // is newer than the cached copy: it was read even later.
+  useEffect(() => {
+    if (cached) {
+      engine?.prune(cached);
+    }
+  }, [engine, cached]);
 
   const locale: AppLocale = data.profile?.locale === "he" ? "he" : "en";
   const t = copy[locale];
-  const queryKey = listQueryKey(data.list.share_slug);
   const shoppingMode = data.list.shopping_mode_enabled;
   const customCategories = data.categories ?? [];
   const tags = useMemo(() => data.tags ?? [], [data.tags]);
+
+  useEffect(() => {
+    shoppingModeRef.current = shoppingMode;
+  }, [shoppingMode]);
+
+  const refreshSoon = useCallback(() => {
+    void refetch();
+  }, [refetch]);
+
+  useListRealtime(data.list.id, refreshSoon);
+
+  const onSyncEvent = useEffectEvent((event: SyncEvent) => {
+    if (event.type === "settled-elsewhere") {
+      refreshSoon();
+      return;
+    }
+
+    if (event.type === "confirmed") {
+      if (event.drained) {
+        // Everything is on the server: one fresh read replaces the local
+        // copies of those changes with the real thing.
+        refreshSoon();
+      }
+      return;
+    }
+
+    const itemId = mutationItemId(event.mutation);
+    // The change is already undone on screen, so the item may only be in
+    // the server copy now (a refused delete) or nowhere yet (a refused add).
+    const name =
+      (itemId &&
+        (data.items.find((item) => item.id === itemId)?.name ??
+          server.items.find((item) => item.id === itemId)?.name)) ||
+      (event.mutation.kind === "add" ? event.mutation.name : null);
+    setNotice(
+      name
+        ? format(t.syncRejectedItem, { name, reason: event.message })
+        : format(t.syncRejected, { reason: event.message }),
+    );
+    refreshSoon();
+  });
+
+  useEffect(() => {
+    if (!engine) {
+      return;
+    }
+    return engine.onEvent((event) => onSyncEvent(event));
+  }, [engine]);
+
+  useEffect(() => {
+    const timers = settleTimers.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
   // A collaborator can delete a tag mid-session; drop it from the filter
   // rather than silently hiding everything.
   const activeTagFilter = useMemo(
@@ -135,19 +272,27 @@ export function ListClient({ initialData }: ListClientProps) {
 
   // Unfiltered: these drive duplicate checks and bulk actions.
   const activeItems = data.items.filter((item) => item.status === "active");
-  const cartItems = [...data.items]
-    .filter((item) => item.status === "in_cart")
+  const liveItems = data.items.filter(
+    (item) => item.status === "active" || item.status === "in_cart",
+  );
+  const cartItems = data.items
+    .filter((item) => item.status === "in_cart" && !settling.has(item.id))
     .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
   const displayItems = useMemo(() => {
+    // Items checked a moment ago stay in place (shown checked) until they settle.
+    const toBuy = data.items.filter(
+      (item) => item.status === "active" || settling.has(item.id),
+    );
+
     if (sortMode === "time") {
-      return [...activeItems].sort((left, right) => left.sort_index - right.sort_index);
+      return toBuy.sort((left, right) => left.sort_index - right.sort_index);
     }
 
     const categoryOrder = new Map(
       (data.categories ?? []).map((category, index) => [category.id, index]),
     );
 
-    return [...activeItems].sort((left, right) => {
+    return toBuy.sort((left, right) => {
       const leftRank =
         left.category == null ? Number.POSITIVE_INFINITY : (categoryOrder.get(left.category) ?? Number.POSITIVE_INFINITY);
       const rightRank =
@@ -159,9 +304,9 @@ export function ListClient({ initialData }: ListClientProps) {
 
       return left.sort_index - right.sort_index;
     });
-  }, [activeItems, data.categories, sortMode]);
-  const archivedItems = [...data.items]
-    .filter((item) => item.status === "archived")
+  }, [data.items, data.categories, settling, sortMode]);
+  const archivedItems = data.items
+    .filter((item) => item.status === "archived" && !settling.has(item.id))
     .sort((left, right) =>
       (right.archived_at ?? right.updated_at).localeCompare(
         left.archived_at ?? left.updated_at,
@@ -189,273 +334,119 @@ export function ListClient({ initialData }: ListClientProps) {
     }
   }, []);
 
-  useEffect(() => {
-    function updateOnlineState() {
-      setOnline(window.navigator.onLine);
-    }
+  // -----------------------------------------------------------------------
+  // Item changes: all go through the outbox. They apply on screen at once,
+  // are saved on the device, and are sent in order with automatic retries.
+  // -----------------------------------------------------------------------
 
-    window.addEventListener("online", updateOnlineState);
-    window.addEventListener("offline", updateOnlineState);
-
-    return () => {
-      window.removeEventListener("online", updateOnlineState);
-      window.removeEventListener("offline", updateOnlineState);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!online) {
-      return;
-    }
-
-    let cancelled = false;
-
-    async function flushQueue() {
-      const queue = readOfflineQueue(data.list.share_slug);
-      if (queue.length === 0) {
-        setPendingCount(0);
-        return;
-      }
-
-      for (const mutation of queue) {
-        if (cancelled) {
-          return;
-        }
-
-        try {
-          await replayOfflineMutation(mutation);
-          removeOfflineMutation(data.list.share_slug, mutation.id);
-        } catch (error) {
-          if (isNetworkLikeError(error)) {
-            break;
-          }
-
-          removeOfflineMutation(data.list.share_slug, mutation.id);
-          await refetch();
-        }
-      }
-
-      setPendingCount(readOfflineQueue(data.list.share_slug).length);
-      await refetch();
-    }
-
-    void flushQueue();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [data.list.share_slug, online, refetch]);
-
-  async function runQueuedMutation(
-    optimistic: (current: ListPayload) => ListPayload,
-    remote: () => Promise<unknown>,
-    offlineMutation: OfflineMutation,
-  ) {
-    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
-    queryClient.setQueryData<ListPayload>(queryKey, optimistic(previous));
-
-    if (!online) {
-      enqueueOfflineMutation(offlineMutation);
-      setPendingCount(readOfflineQueue(data.list.share_slug).length);
-      return;
-    }
-
-    try {
-      await remote();
-      await refetch();
-    } catch (error) {
-      if (isNetworkLikeError(error)) {
-        enqueueOfflineMutation(offlineMutation);
-        setPendingCount(readOfflineQueue(data.list.share_slug).length);
-        return;
-      }
-
-      queryClient.setQueryData(queryKey, previous);
-      throw error;
-    }
+  function enqueue(input: ListMutationInput) {
+    setNotice(null);
+    engine?.enqueue(input);
   }
 
-  async function handleAddItem(name: string) {
+  function settle(itemId: string) {
+    setSettling((current) => new Set(current).add(itemId));
+    const timers = settleTimers.current;
+    window.clearTimeout(timers.get(itemId));
+    timers.set(
+      itemId,
+      window.setTimeout(() => {
+        timers.delete(itemId);
+        setSettling((current) => {
+          if (!current.has(itemId)) {
+            return current;
+          }
+          const next = new Set(current);
+          next.delete(itemId);
+          return next;
+        });
+      }, SETTLE_MS),
+    );
+  }
+
+  function unsettle(itemId: string) {
+    const timers = settleTimers.current;
+    window.clearTimeout(timers.get(itemId));
+    timers.delete(itemId);
+    setSettling((current) => {
+      if (!current.has(itemId)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.delete(itemId);
+      return next;
+    });
+  }
+
+  function handleAddItem(name: string) {
     const normalized = normalizeProductName(name);
     if (!normalized) {
       return;
     }
 
-    const activeDuplicate = [...activeItems, ...cartItems].find(
-      (item) => item.normalized_name === normalized,
-    );
-
-    if (activeDuplicate) {
+    if (liveItems.some((item) => item.normalized_name === normalized)) {
       setNotice(t.alreadyListed);
       return;
     }
 
-    const itemId = crypto.randomUUID();
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-    const sortIndex =
-      Math.max(0, ...data.items.map((item) => item.sort_index)) + 1;
-
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticAdd(current, {
-          itemId,
-          name,
-          sortIndex,
-          viewerId: data.viewer.id,
-          mutationId,
-          deviceId,
-          queued: !online,
-        }),
-      () =>
-        addListItem({
-          listId: data.list.id,
-          itemId,
-          name,
-          sortIndex,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "add",
-        listId: data.list.id,
-        itemId,
-        name,
-        sortIndex,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
+    enqueue({
+      kind: "add",
+      listId: data.list.id,
+      itemId: crypto.randomUUID(),
+      name: name.trim(),
+      sortIndex: nextSortIndex(data.items),
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
   }
 
-  async function handleRenameItem(itemId: string, name: string) {
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
+  function handleRenameItem(itemId: string, name: string) {
+    const item = data.items.find((entry) => entry.id === itemId);
+    const nextName = name.trim();
+    if (!item || !nextName || nextName === item.name) {
+      return;
+    }
 
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticItemChange(current, itemId, (item) => ({
-          ...item,
-          name,
-          normalized_name: normalizeProductName(name),
-          _optimistic: true,
-          _queued: !online,
-        })),
-      () =>
-        updateListItemName({
-          itemId,
-          name,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "updateName",
-        itemId,
-        name,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
+    enqueue({
+      kind: "updateName",
+      itemId,
+      name: nextName,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
   }
 
-  async function handleArchiveItem(itemId: string) {
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticItemChange(current, itemId, (item) => ({
-          ...item,
-          status: "archived",
-          archived_at: new Date().toISOString(),
-          _optimistic: true,
-          _queued: !online,
-        })),
-      () =>
-        archiveListItem({
-          itemId,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "archive",
-        itemId,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
-  }
-
-  async function handleMarkInCart(itemId: string) {
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticItemChange(current, itemId, (item) => ({
-          ...item,
-          status: "in_cart",
-          archived_at: null,
-          updated_at: new Date().toISOString(),
-          _optimistic: true,
-          _queued: !online,
-        })),
-      () =>
-        markItemInCart({
-          itemId,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "markInCart",
-        itemId,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
-  }
-
-  async function handleItemToggle(itemId: string) {
+  function handleItemToggle(itemId: string) {
     const item = data.items.find((entry) => entry.id === itemId);
     if (!item) {
       return;
     }
 
     if (item.status === "archived" || item.status === "in_cart") {
-      await handleRestoreItem(item);
+      handleRestoreItem(item);
       return;
     }
 
-    if (shoppingMode) {
-      await handleMarkInCart(item.id);
-      return;
-    }
-
-    await handleArchiveItem(item.id);
+    settle(item.id);
+    enqueue({
+      kind: shoppingMode ? "markInCart" : "archive",
+      itemId: item.id,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
   }
 
-  async function handleRestoreItem(itemOrId: string | ListItemRecord) {
-    const item = typeof itemOrId === "string"
-      ? data.items.find((entry) => entry.id === itemOrId)
-      : itemOrId;
+  function handleRestoreItem(itemOrId: string | ListItemRecord) {
+    const item =
+      typeof itemOrId === "string"
+        ? data.items.find((entry) => entry.id === itemOrId)
+        : data.items.find((entry) => entry.id === itemOrId.id) ?? itemOrId;
 
     if (!item) {
       return;
     }
 
-    const duplicateActive = [...activeItems, ...cartItems].find(
+    const duplicateActive = liveItems.find(
       (entry) =>
         entry.id !== item.id &&
         entry.normalized_name === normalizeProductName(item.name),
@@ -466,41 +457,18 @@ export function ListClient({ initialData }: ListClientProps) {
       return;
     }
 
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-    const sortIndex =
-      Math.max(0, ...data.items.map((entry) => entry.sort_index)) + 1;
+    // Undoing a check within the settle window puts the item back exactly
+    // where it was; restoring from Cart/Bought adds it to the end.
+    const undoInPlace = settling.has(item.id);
+    unsettle(item.id);
 
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticItemChange(current, item.id, (entry) => ({
-          ...entry,
-          status: "active",
-          archived_at: null,
-          sort_index: sortIndex,
-          // An item archived by "amount -> 0" has to come back off zero.
-          amount: Math.max(entry.amount ?? 1, 1),
-          _optimistic: true,
-          _queued: !online,
-        })),
-      () =>
-        restoreArchivedItem({
-          itemId: item.id,
-          sortIndex,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "restore",
-        itemId: item.id,
-        sortIndex,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
+    enqueue({
+      kind: "restore",
+      itemId: item.id,
+      sortIndex: undoInPlace ? item.sort_index : nextSortIndex(data.items),
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
   }
 
   function requestDeleteItem(itemId: string) {
@@ -509,140 +477,40 @@ export function ListClient({ initialData }: ListClientProps) {
   }
 
   async function handleDeleteItem(itemId: string) {
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-
-    await runQueuedMutation(
-      (current) => applyOptimisticItemChange(current, itemId, () => null),
-      () =>
-        deleteListItem({
-          itemId,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "delete",
-        itemId,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
-  }
-
-  async function handleCopyLink() {
-    await navigator.clipboard.writeText(
-      `${window.location.origin}/lists/${data.list.share_slug}`,
-    );
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
-  }
-
-  async function handleLocaleToggle() {
-    const nextLocale = locale === "en" ? "he" : "en";
-    await updateProfileLocale(nextLocale);
-    queryClient.setQueryData<ListPayload>(queryKey, {
-      ...data,
-      profile: data.profile ? { ...data.profile, locale: nextLocale } : data.profile,
+    unsettle(itemId);
+    enqueue({
+      kind: "delete",
+      itemId,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
     });
   }
 
-  async function handleRenameList() {
-    const nextTitle = titleDraft.trim();
-    setTitleEditing(false);
-
-    if (!nextTitle || nextTitle === data.list.title) {
-      return;
-    }
-
-    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
-    queryClient.setQueryData<ListPayload>(queryKey, {
-      ...previous,
-      list: { ...previous.list, title: nextTitle },
+  function handlePickCategory(itemId: string, category: string | null) {
+    enqueue({
+      kind: "setCategory",
+      itemId,
+      category,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
     });
-
-    try {
-      await renameList(data.list.id, nextTitle);
-      await refetch();
-    } catch (error) {
-      queryClient.setQueryData(queryKey, previous);
-      setNotice(error instanceof Error ? error.message : "Unable to rename list");
-    }
   }
 
-  async function handlePickCategory(itemId: string, category: string | null) {
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticItemChange(current, itemId, (item) => ({
-          ...item,
-          category,
-          category_source: category === null ? null : "manual",
-          _optimistic: true,
-          _queued: !online,
-        })),
-      () =>
-        setItemCategory({
-          itemId,
-          category,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "setCategory",
-        itemId,
-        category,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
-  }
-
-  async function handleSetTags(itemId: string, tagIds: string[]) {
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticItemChange(current, itemId, (item) => ({
-          ...item,
-          tag_ids: tagIds,
-          _optimistic: true,
-          _queued: !online,
-        })),
-      () =>
-        setItemTags({
-          itemId,
-          tagIds,
-          deviceId,
-          mutationId,
-        }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "setTags",
-        itemId,
-        tagIds,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
-    );
+  function handleSetTags(itemId: string, tagIds: string[]) {
+    enqueue({
+      kind: "setTags",
+      itemId,
+      tagIds,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
   }
 
   /**
-   * Amount and status are coupled: 0 means bought. The optimistic reducer here
-   * has to mirror set_list_item_amount_with_session or the row will jump
-   * between sections on the next poll.
+   * Amount and status are coupled: 0 means bought. The reducer for
+   * "setAmount" mirrors set_list_item_amount_with_session exactly.
    */
-  async function handleSetAmount(itemId: string, amount: number) {
+  function handleSetAmount(itemId: string, amount: number) {
     const item = data.items.find((entry) => entry.id === itemId);
     if (!item || amount < 0) {
       return;
@@ -651,7 +519,7 @@ export function ListClient({ initialData }: ListClientProps) {
     const isReviving = amount > 0 && item.status === "archived";
 
     if (isReviving) {
-      const duplicateActive = [...activeItems, ...cartItems].find(
+      const duplicateActive = liveItems.find(
         (entry) =>
           entry.id !== item.id &&
           entry.normalized_name === normalizeProductName(item.name),
@@ -663,46 +531,155 @@ export function ListClient({ initialData }: ListClientProps) {
       }
     }
 
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-    const sortIndex = Math.max(0, ...data.items.map((entry) => entry.sort_index)) + 1;
+    enqueue({
+      kind: "setAmount",
+      itemId,
+      amount,
+      sortIndex: nextSortIndex(data.items),
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
+  }
 
-    await runQueuedMutation(
-      (current) =>
-        applyOptimisticItemChange(current, itemId, (entry) => ({
-          ...entry,
-          amount,
-          status: amount === 0 ? "archived" : isReviving ? "active" : entry.status,
-          archived_at:
-            amount === 0
-              ? new Date().toISOString()
-              : isReviving
-              ? null
-              : entry.archived_at,
-          sort_index: isReviving ? sortIndex : entry.sort_index,
-          _optimistic: true,
-          _queued: !online,
-        })),
-      () =>
-        setItemAmount({
-          itemId,
-          amount,
-          sortIndex,
-          deviceId,
-          mutationId,
+  function handleStartShopping() {
+    if (shoppingMode) {
+      return;
+    }
+
+    enqueue({ kind: "startShopping", listId: data.list.id });
+  }
+
+  function handleFinishShopping() {
+    if (!shoppingMode && cartItems.length === 0) {
+      return;
+    }
+
+    if (!window.confirm(t.finishShoppingConfirm)) {
+      return;
+    }
+
+    enqueue({
+      kind: "finishShopping",
+      listId: data.list.id,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
+  }
+
+  function handleMarkAllBought() {
+    if (activeItems.length === 0) {
+      setNotice(t.bulkArchiveEmpty);
+      return;
+    }
+
+    if (!window.confirm(t.bulkArchiveConfirm)) {
+      return;
+    }
+
+    enqueue({
+      kind: "archiveAll",
+      listId: data.list.id,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
+    setNotice(t.bulkArchiveDone);
+  }
+
+  function handleMarkAllNotBought() {
+    if (archivedItems.length === 0) {
+      setNotice(t.bulkRestoreEmpty);
+      return;
+    }
+
+    if (!window.confirm(t.bulkRestoreConfirm)) {
+      return;
+    }
+
+    enqueue({
+      kind: "restoreAll",
+      listId: data.list.id,
+      deviceId: getDeviceId(),
+      mutationId: crypto.randomUUID(),
+    });
+    setNotice(t.bulkRestoreDone);
+  }
+
+  function handleClearCategories() {
+    if (aiCategorizedCount === 0) {
+      setNotice(t.clearCategoriesEmpty);
+      return;
+    }
+
+    if (!window.confirm(t.clearCategoriesConfirm)) {
+      return;
+    }
+
+    enqueue({ kind: "clearAiCategories" });
+    setNotice(t.clearCategoriesDone);
+  }
+
+  function handleRenameList() {
+    const nextTitle = titleDraft.trim();
+    setTitleEditing(false);
+
+    if (!nextTitle || nextTitle === data.list.title) {
+      return;
+    }
+
+    enqueue({ kind: "renameList", listId: data.list.id, title: nextTitle });
+  }
+
+  // -----------------------------------------------------------------------
+  // Settings writes (online only, not queued). They are fenced so a list
+  // read that was already in flight cannot briefly undo them.
+  // -----------------------------------------------------------------------
+
+  async function runFenced<T>(
+    write: () => Promise<T>,
+    optimistic?: (current: ListPayload) => ListPayload,
+  ): Promise<T> {
+    const fence = fenceRef.current;
+    fence.inflight += 1;
+
+    try {
+      if (optimistic) {
+        await queryClient.cancelQueries({ queryKey });
+        queryClient.setQueryData<ListPayload>(queryKey, (current) =>
+          optimistic(current ?? server),
+        );
+      }
+
+      return await write();
+    } finally {
+      fence.inflight -= 1;
+      fence.releasedAt = syncNow();
+      // Success or failure, the next read is the source of truth again.
+      void refetch();
+    }
+  }
+
+  async function handleLocaleToggle() {
+    const nextLocale = locale === "en" ? "he" : "en";
+
+    try {
+      await runFenced(
+        () => updateProfileLocale(nextLocale),
+        (current) => ({
+          ...current,
+          profile: current.profile ? { ...current.profile, locale: nextLocale } : current.profile,
         }),
-      {
-        id: crypto.randomUUID(),
-        shareSlug: data.list.share_slug,
-        kind: "setAmount",
-        itemId,
-        amount,
-        sortIndex,
-        deviceId,
-        mutationId,
-        createdAt: new Date().toISOString(),
-      },
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : t.bulkError);
+    }
+  }
+
+  async function handleCopyLink() {
+    await navigator.clipboard.writeText(
+      `${window.location.origin}/lists/${data.list.share_slug}`,
     );
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
   }
 
   function mergeCategories(
@@ -728,21 +705,23 @@ export function ListClient({ initialData }: ListClientProps) {
     setNotice(null);
 
     try {
-      const result = await classifyListItems(data.list.share_slug, params);
-      queryClient.setQueryData<ListPayload>(queryKey, (current) => {
-        const base = current ?? data;
-        const itemsById = new Map(result.updated.map((item) => [item.id, item]));
-        const categories = mergeCategories(base.categories ?? [], result.createdCategories);
+      await runFenced(async () => {
+        const result = await classifyListItems(data.list.share_slug, params);
+        queryClient.setQueryData<ListPayload>(queryKey, (current) => {
+          const base = current ?? server;
+          const itemsById = new Map(result.updated.map((item) => [item.id, item]));
+          const categories = mergeCategories(base.categories ?? [], result.createdCategories);
 
-        return {
-          ...base,
-          categories,
-          items: base.items.map((item) => {
-            // Server rows come straight off list_items and carry no tag_ids.
-            const next = itemsById.get(item.id);
-            return next ? { ...next, tag_ids: item.tag_ids ?? [] } : item;
-          }),
-        };
+          return {
+            ...base,
+            categories,
+            items: base.items.map((item) => {
+              // Server rows come straight off list_items and carry no tag_ids.
+              const next = itemsById.get(item.id);
+              return next ? { ...next, tag_ids: item.tag_ids ?? [] } : item;
+            }),
+          };
+        });
       });
     } catch (error) {
       console.error("[classify] client error:", error);
@@ -755,251 +734,22 @@ export function ListClient({ initialData }: ListClientProps) {
   }
 
   async function handleReorderCategories(categoryIds: string[]) {
-    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
     const orderMap = new Map(categoryIds.map((id, index) => [id, index]));
-    queryClient.setQueryData<ListPayload>(queryKey, {
-      ...previous,
-      categories: [...previous.categories]
-        .map((category) => ({
-          ...category,
-          sort_index: orderMap.get(category.id) ?? category.sort_index,
-        }))
-        .sort((left, right) => left.sort_index - right.sort_index),
-    });
     try {
-      await reorderListCategories(data.list.id, categoryIds);
-    } catch (error) {
-      queryClient.setQueryData(queryKey, previous);
-      throw error instanceof Error ? error : new Error(t.categoryError);
-    }
-  }
-
-  async function handleStartShopping() {
-    if (shoppingMode || busyShopping !== null) {
-      return;
-    }
-
-    setBusyShopping("start");
-    try {
-      await runQueuedMutation(
+      await runFenced(
+        () => reorderListCategories(data.list.id, categoryIds),
         (current) => ({
           ...current,
-          list: { ...current.list, shopping_mode_enabled: true },
+          categories: [...current.categories]
+            .map((category) => ({
+              ...category,
+              sort_index: orderMap.get(category.id) ?? category.sort_index,
+            }))
+            .sort((left, right) => left.sort_index - right.sort_index),
         }),
-        () => startShopping(data.list.id),
-        {
-          id: crypto.randomUUID(),
-          shareSlug: data.list.share_slug,
-          kind: "startShopping",
-          listId: data.list.id,
-          createdAt: new Date().toISOString(),
-        },
       );
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : t.bulkError);
-    } finally {
-      setBusyShopping(null);
-    }
-  }
-
-  async function handleFinishShopping() {
-    if ((!shoppingMode && cartItems.length === 0) || busyShopping !== null) {
-      return;
-    }
-
-    if (!window.confirm(t.finishShoppingConfirm)) {
-      return;
-    }
-
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-
-    setBusyShopping("finish");
-    try {
-      await runQueuedMutation(
-        (current) => {
-          const archivedAt = new Date().toISOString();
-          return {
-            ...current,
-            list: { ...current.list, shopping_mode_enabled: false },
-            items: current.items.map((item) =>
-              item.status === "in_cart" && item.deleted_at == null
-                ? {
-                    ...item,
-                    status: "archived",
-                    archived_at: archivedAt,
-                    _optimistic: true,
-                    _queued: !online,
-                  }
-                : item,
-            ),
-          };
-        },
-        () =>
-          finishShopping({
-            listId: data.list.id,
-            deviceId,
-            mutationId,
-          }),
-        {
-          id: crypto.randomUUID(),
-          shareSlug: data.list.share_slug,
-          kind: "finishShopping",
-          listId: data.list.id,
-          deviceId,
-          mutationId,
-          createdAt: new Date().toISOString(),
-        },
-      );
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : t.bulkError);
-    } finally {
-      setBusyShopping(null);
-    }
-  }
-
-  async function handleMarkAllBought() {
-    if (busyBulk !== null) {
-      return;
-    }
-
-    if (activeItems.length === 0) {
-      setNotice(t.bulkArchiveEmpty);
-      return;
-    }
-
-    if (!window.confirm(t.bulkArchiveConfirm)) {
-      return;
-    }
-
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
-    const archivedAt = new Date().toISOString();
-
-    queryClient.setQueryData<ListPayload>(queryKey, {
-      ...previous,
-      items: previous.items.map((item) =>
-        item.status === "active" && item.deleted_at == null
-          ? { ...item, status: "archived", archived_at: archivedAt, _optimistic: true }
-          : item,
-      ),
-    });
-
-    setBusyBulk("archive");
-    try {
-      await bulkArchiveActiveItems({
-        listId: data.list.id,
-        deviceId,
-        mutationId,
-      });
-      await refetch();
-      setNotice(t.bulkArchiveDone);
-    } catch (error) {
-      queryClient.setQueryData(queryKey, previous);
-      setNotice(error instanceof Error ? error.message : t.bulkError);
-    } finally {
-      setBusyBulk(null);
-    }
-  }
-
-  async function handleMarkAllNotBought() {
-    if (busyBulk !== null) {
-      return;
-    }
-
-    if (archivedItems.length === 0) {
-      setNotice(t.bulkRestoreEmpty);
-      return;
-    }
-
-    if (!window.confirm(t.bulkRestoreConfirm)) {
-      return;
-    }
-
-    const mutationId = crypto.randomUUID();
-    const deviceId = getDeviceId();
-    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
-    const baseSort = Math.max(0, ...previous.items.map((item) => item.sort_index));
-    let offset = 0;
-
-    queryClient.setQueryData<ListPayload>(queryKey, {
-      ...previous,
-      items: previous.items.map((item) => {
-        if (item.status !== "archived" || item.deleted_at != null) {
-          return item;
-        }
-
-        offset += 1;
-        return {
-          ...item,
-          status: "active",
-          archived_at: null,
-          sort_index: baseSort + offset,
-          amount: Math.max(item.amount ?? 1, 1),
-          _optimistic: true,
-        };
-      }),
-    });
-
-    setBusyBulk("restore");
-    try {
-      await bulkRestoreArchivedItems({
-        listId: data.list.id,
-        deviceId,
-        mutationId,
-      });
-      await refetch();
-      setNotice(t.bulkRestoreDone);
-    } catch (error) {
-      queryClient.setQueryData(queryKey, previous);
-      setNotice(error instanceof Error ? error.message : t.bulkError);
-    } finally {
-      setBusyBulk(null);
-    }
-  }
-
-  async function handleClearCategories() {
-    if (busyBulk !== null) {
-      return;
-    }
-
-    if (aiCategorizedCount === 0) {
-      setNotice(t.clearCategoriesEmpty);
-      return;
-    }
-
-    if (!window.confirm(t.clearCategoriesConfirm)) {
-      return;
-    }
-
-    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
-    queryClient.setQueryData<ListPayload>(queryKey, {
-      ...previous,
-      items: previous.items.map((item) =>
-        item.deleted_at == null &&
-        item.category != null &&
-        item.category_source === "ai"
-          ? {
-              ...item,
-              category: null,
-              category_source: null,
-              _optimistic: true,
-            }
-          : item,
-      ),
-    });
-
-    setBusyBulk("clear");
-    try {
-      await clearListItemCategories(data.list.share_slug);
-      await refetch();
-      setNotice(t.clearCategoriesDone);
-    } catch (error) {
-      queryClient.setQueryData(queryKey, previous);
-      setNotice(error instanceof Error ? error.message : t.bulkError);
-    } finally {
-      setBusyBulk(null);
+      throw error instanceof Error ? error : new Error(t.categoryError);
     }
   }
 
@@ -1007,11 +757,12 @@ export function ListClient({ initialData }: ListClientProps) {
     if (busyCreateCategory) return;
     setBusyCreateCategory(true);
     try {
-      await createListCategory(data.list.id, {
-        label,
-        color: color || DEFAULT_CUSTOM_CATEGORY_COLOR,
-      });
-      await refetch();
+      await runFenced(() =>
+        createListCategory(data.list.id, {
+          label,
+          color: color || DEFAULT_CUSTOM_CATEGORY_COLOR,
+        }),
+      );
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t.categoryError);
     } finally {
@@ -1026,8 +777,7 @@ export function ListClient({ initialData }: ListClientProps) {
     if (busyCategoryId !== null) return;
     setBusyCategoryId(categoryId);
     try {
-      await renameListCategory(data.list.id, categoryId, updates);
-      await refetch();
+      await runFenced(() => renameListCategory(data.list.id, categoryId, updates));
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t.categoryError);
     } finally {
@@ -1039,8 +789,7 @@ export function ListClient({ initialData }: ListClientProps) {
     if (busyCategoryId !== null) return;
     setBusyCategoryId(categoryId);
     try {
-      await deleteListCategory(data.list.id, categoryId);
-      await refetch();
+      await runFenced(() => deleteListCategory(data.list.id, categoryId));
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t.categoryError);
     } finally {
@@ -1052,11 +801,12 @@ export function ListClient({ initialData }: ListClientProps) {
     if (busyCreateTag) return;
     setBusyCreateTag(true);
     try {
-      await createListTag(data.list.id, {
-        label,
-        icon: icon || DEFAULT_TAG_ICON,
-      });
-      await refetch();
+      await runFenced(() =>
+        createListTag(data.list.id, {
+          label,
+          icon: icon || DEFAULT_TAG_ICON,
+        }),
+      );
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t.tagError);
     } finally {
@@ -1071,8 +821,7 @@ export function ListClient({ initialData }: ListClientProps) {
     if (busyTagId !== null) return;
     setBusyTagId(tagId);
     try {
-      await renameListTag(data.list.id, tagId, updates);
-      await refetch();
+      await runFenced(() => renameListTag(data.list.id, tagId, updates));
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t.tagError);
     } finally {
@@ -1084,9 +833,8 @@ export function ListClient({ initialData }: ListClientProps) {
     if (busyTagId !== null) return;
     setBusyTagId(tagId);
     try {
-      await deleteListTag(data.list.id, tagId);
+      await runFenced(() => deleteListTag(data.list.id, tagId));
       setTagFilter((current) => current.filter((id) => id !== tagId));
-      await refetch();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t.tagError);
     } finally {
@@ -1095,21 +843,21 @@ export function ListClient({ initialData }: ListClientProps) {
   }
 
   async function handleReorderTags(tagIds: string[]) {
-    const previous = queryClient.getQueryData<ListPayload>(queryKey) ?? data;
     const orderMap = new Map(tagIds.map((id, index) => [id, index]));
-    queryClient.setQueryData<ListPayload>(queryKey, {
-      ...previous,
-      tags: [...(previous.tags ?? [])]
-        .map((tag) => ({
-          ...tag,
-          sort_index: orderMap.get(tag.id) ?? tag.sort_index,
-        }))
-        .sort((left, right) => left.sort_index - right.sort_index),
-    });
     try {
-      await reorderListTags(data.list.id, tagIds);
+      await runFenced(
+        () => reorderListTags(data.list.id, tagIds),
+        (current) => ({
+          ...current,
+          tags: [...(current.tags ?? [])]
+            .map((tag) => ({
+              ...tag,
+              sort_index: orderMap.get(tag.id) ?? tag.sort_index,
+            }))
+            .sort((left, right) => left.sort_index - right.sort_index),
+        }),
+      );
     } catch (error) {
-      queryClient.setQueryData(queryKey, previous);
       throw error instanceof Error ? error : new Error(t.tagError);
     }
   }
@@ -1117,6 +865,27 @@ export function ListClient({ initialData }: ListClientProps) {
   function handleSortModeChange(next: SortMode) {
     setSortMode(next);
     window.localStorage.setItem(sortStorageKey, next);
+  }
+
+  function renderItem(item: ListItemRecord) {
+    return (
+      <ItemRow
+        key={item.id}
+        locale={locale}
+        item={item}
+        customCategories={customCategories}
+        tags={tags}
+        justChecked={settling.has(item.id) && item.status !== "active"}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onRename={handleRenameItem}
+        onArchive={handleItemToggle}
+        onRestore={handleRestoreItem}
+        onDelete={requestDeleteItem}
+        onPickCategory={handlePickCategory}
+        onSetTags={handleSetTags}
+        onSetAmount={handleSetAmount}
+      />
+    );
   }
 
   return (
@@ -1132,7 +901,7 @@ export function ListClient({ initialData }: ListClientProps) {
                 <Link href="/" className="icon-button" aria-label={t.back}>
                   <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
                 </Link>
-                <button type="button" className="icon-button" onClick={handleLocaleToggle}>
+                <button type="button" className="icon-button" onClick={() => void handleLocaleToggle()}>
                   {locale === "en" ? "עב" : "EN"}
                 </button>
                 <button
@@ -1152,8 +921,7 @@ export function ListClient({ initialData }: ListClientProps) {
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => void handleStartShopping()}
-                    disabled={busyShopping === "start"}
+                    onClick={handleStartShopping}
                   >
                     {t.startShopping}
                   </button>
@@ -1172,14 +940,14 @@ export function ListClient({ initialData }: ListClientProps) {
                     className="mt-3"
                     onSubmit={(event) => {
                       event.preventDefault();
-                      void handleRenameList();
+                      handleRenameList();
                     }}
                   >
                     <input
                       autoFocus
                       value={titleDraft}
                       onChange={(event) => setTitleDraft(event.target.value)}
-                      onBlur={() => void handleRenameList()}
+                      onBlur={() => handleRenameList()}
                       onKeyDown={(event) => {
                         if (event.key === "Escape") {
                           setTitleEditing(false);
@@ -1215,26 +983,13 @@ export function ListClient({ initialData }: ListClientProps) {
             </div>
 
             <div className="mt-5 flex flex-wrap items-center gap-3 text-sm text-ink/62">
-              <span className="inline-flex items-center gap-2">
-                {online ? (
-                  <Signal className="h-4 w-4 text-herb" />
-                ) : (
-                  <SignalZero className="h-4 w-4 text-tomato" />
-                )}
-                {online ? t.online : t.offline}
-              </span>
-              {pendingCount > 0 ? (
-                <span className="inline-flex items-center gap-2 text-herb">
-                  <LoaderCircle className="h-4 w-4 animate-spin" />
-                  {pendingCount} {t.pendingSync}
-                </span>
-              ) : null}
-              {isFetching ? (
-                <span className="inline-flex items-center gap-2">
-                  <LoaderCircle className="h-4 w-4 animate-spin" />
-                  Syncing
-                </span>
-              ) : null}
+              <SyncStatus
+                locale={locale}
+                online={online}
+                sync={sync}
+                readFailing={readFailing}
+                shareSlug={shareSlug}
+              />
             </div>
 
             {shoppingMode ? (
@@ -1247,7 +1002,9 @@ export function ListClient({ initialData }: ListClientProps) {
           <section className="mt-4 space-y-4">
             <div className="flex items-center justify-between px-1">
               <h2 className="section-title">{t.activeItems}</h2>
-              <span className="text-sm text-ink/52">{visibleActiveItems.length}</span>
+              <span className="text-sm text-ink/52">
+                {visibleActiveItems.filter((item) => item.status === "active").length}
+              </span>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 px-1">
@@ -1270,25 +1027,7 @@ export function ListClient({ initialData }: ListClientProps) {
                 {isFiltering ? t.noItemsForFilter : t.emptyList}
               </div>
             ) : (
-              <div className="space-y-3">
-                {visibleActiveItems.map((item) => (
-                  <ItemRow
-                    key={item.id}
-                    locale={locale}
-                    item={item}
-                    customCategories={customCategories}
-                    tags={tags}
-                    onOpenSettings={() => setSettingsOpen(true)}
-                    onRename={handleRenameItem}
-                    onArchive={handleItemToggle}
-                    onRestore={handleRestoreItem}
-                    onDelete={requestDeleteItem}
-                    onPickCategory={handlePickCategory}
-                    onSetTags={handleSetTags}
-                    onSetAmount={handleSetAmount}
-                  />
-                ))}
-              </div>
+              <div className="space-y-3">{visibleActiveItems.map(renderItem)}</div>
             )}
           </section>
 
@@ -1308,28 +1047,11 @@ export function ListClient({ initialData }: ListClientProps) {
                   <button
                     type="button"
                     className="btn-primary w-full"
-                    onClick={() => void handleFinishShopping()}
-                    disabled={busyShopping === "finish"}
+                    onClick={handleFinishShopping}
                   >
                     {t.finishShopping}
                   </button>
-                  {visibleCartItems.map((item) => (
-                    <ItemRow
-                      key={item.id}
-                      locale={locale}
-                      item={item}
-                      customCategories={customCategories}
-                      tags={tags}
-                      onOpenSettings={() => setSettingsOpen(true)}
-                      onRename={handleRenameItem}
-                      onArchive={handleItemToggle}
-                      onRestore={handleRestoreItem}
-                      onDelete={requestDeleteItem}
-                      onPickCategory={handlePickCategory}
-                      onSetTags={handleSetTags}
-                      onSetAmount={handleSetAmount}
-                    />
-                  ))}
+                  {visibleCartItems.map(renderItem)}
                 </div>
               ) : null}
             </section>
@@ -1355,23 +1077,7 @@ export function ListClient({ initialData }: ListClientProps) {
                     {isFiltering ? t.noItemsForFilter : t.archivedHint}
                   </div>
                 ) : (
-                  visibleArchivedItems.map((item) => (
-                    <ItemRow
-                      key={item.id}
-                      locale={locale}
-                      item={item}
-                      customCategories={customCategories}
-                      tags={tags}
-                      onOpenSettings={() => setSettingsOpen(true)}
-                      onRename={handleRenameItem}
-                      onArchive={handleItemToggle}
-                      onRestore={handleRestoreItem}
-                      onDelete={requestDeleteItem}
-                      onPickCategory={handlePickCategory}
-                      onSetTags={handleSetTags}
-                      onSetAmount={handleSetAmount}
-                    />
-                  ))
+                  visibleArchivedItems.map(renderItem)
                 )}
               </div>
             ) : null}
@@ -1411,7 +1117,7 @@ export function ListClient({ initialData }: ListClientProps) {
           activeCount={activeItems.length}
           archivedCount={archivedItems.length}
           aiCategorizedCount={aiCategorizedCount}
-          busyBulk={busyBulk}
+          busyBulk={null}
           customCategories={customCategories}
           busyCategoryId={busyCategoryId}
           busyCreateCategory={busyCreateCategory}

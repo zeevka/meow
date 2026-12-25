@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 
 const createSchema = z.object({
@@ -25,10 +26,6 @@ export async function POST(request: Request, { params }: RouteProps) {
 
     return NextResponse.json(created);
   } catch (error) {
-    console.error("[lists/categories POST] failed:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to create category" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to create category");
   }
 }

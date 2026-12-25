@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { errorResponse } from "@/lib/api-errors";
 import { fetchDashboardForSession } from "@/lib/custom-auth";
 
 export async function GET() {
@@ -11,10 +12,7 @@ export async function GET() {
 
     return NextResponse.json(result.data);
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to load dashboard" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to load dashboard");
   }
 }
 

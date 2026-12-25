@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, PencilLine, Trash2, Undo2 } from "lucide-react";
+import { Check, CloudOff, PencilLine, Trash2, Undo2 } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { AmountStepper } from "@/components/lists/amount-stepper";
@@ -26,6 +26,12 @@ type ItemRowProps = {
   item: ListItemRecord;
   customCategories: ListCategoryRecord[];
   tags: ListTagRecord[];
+  /**
+   * The user just checked this item: it stays where it is for a moment,
+   * visibly checked, before moving to its new section. That confirms the
+   * tap and keeps the rows under the user's finger from jumping.
+   */
+  justChecked?: boolean;
   onOpenSettings?: () => void;
   onRename: (itemId: string, name: string) => Promise<void> | void;
   onArchive: (itemId: string) => Promise<void> | void;
@@ -41,6 +47,7 @@ export function ItemRow({
   item,
   customCategories,
   tags,
+  justChecked = false,
   onOpenSettings,
   onRename,
   onArchive,
@@ -74,8 +81,8 @@ export function ItemRow({
         className={cn(
           "flex items-center gap-3 rounded-[24px] border border-olive/10 bg-white px-4 py-3",
           !dragging && "transition",
-          isArchived && "opacity-80",
-          isInCart && "border-herb/18 bg-herb/5",
+          isArchived && !justChecked && "opacity-80",
+          (isInCart || justChecked) && "border-herb/18 bg-herb/5",
         )}
         style={{
           transform: `translateX(${isRtl ? -translateX : translateX}px)`,
@@ -163,14 +170,22 @@ export function ItemRow({
           onClick={() => (isUndoState ? onRestore(item.id) : onArchive(item.id))}
           className={cn(
             "flex h-11 w-11 shrink-0 items-center justify-center rounded-full border transition",
-            isArchived
+            justChecked
+              ? "scale-105 border-herb bg-herb text-paper"
+              : isArchived
               ? "border-herb/25 bg-herb/10 text-herb"
               : isInCart
               ? "border-herb/20 bg-herb/10 text-herb hover:bg-herb/16"
               : "border-olive/18 bg-paper text-olive hover:bg-herb/12 hover:text-herb",
           )}
         >
-          {isUndoState ? <Undo2 className="h-4 w-4" /> : <Check className="h-4 w-4" />}
+          {justChecked ? (
+            <Check className="h-5 w-5" strokeWidth={3} />
+          ) : isUndoState ? (
+            <Undo2 className="h-4 w-4" />
+          ) : (
+            <Check className="h-4 w-4" />
+          )}
         </button>
 
         <div className="min-w-0 flex-1">
@@ -204,8 +219,16 @@ export function ItemRow({
               >
                 {item.name}
               </p>
-              {item._queued ? (
-                <p className="mt-1 text-xs text-herb">{t.pendingSync}</p>
+              {justChecked ? (
+                <p className="mt-1 text-xs font-medium text-herb">
+                  {isInCart ? t.markedInCart : t.markedBought}
+                </p>
+              ) : null}
+              {item._sync === "waiting" ? (
+                <p className="mt-1 inline-flex items-center gap-1 text-xs text-[#a06a12]">
+                  <CloudOff aria-hidden="true" className="h-3 w-3" />
+                  {t.pendingSync}
+                </p>
               ) : null}
             </button>
           )}

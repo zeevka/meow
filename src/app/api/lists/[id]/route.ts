@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 
 const shoppingSchema = z.object({
@@ -14,26 +15,6 @@ const renameSchema = z.object({
   title: z.string().min(1),
 });
 
-function describeError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (error && typeof error === "object") {
-    const obj = error as Record<string, unknown>;
-    const parts = [obj.message, obj.code, obj.details, obj.hint]
-      .filter((value): value is string => typeof value === "string" && value.length > 0);
-    if (parts.length > 0) {
-      return parts.join(" — ");
-    }
-    try {
-      return JSON.stringify(error);
-    } catch {
-      return String(error);
-    }
-  }
-  return String(error);
-}
-
 type RouteProps = {
   params: Promise<{
     id: string;
@@ -44,13 +25,11 @@ export async function PATCH(request: Request, { params }: RouteProps) {
   let body: unknown;
   try {
     body = await request.json();
-  } catch (error) {
-    console.error("[lists/PATCH] invalid json:", error);
+  } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
   const { id } = await params;
-  console.log(`[lists/PATCH] id=${id} body=${JSON.stringify(body)}`);
 
   try {
     if (
@@ -83,10 +62,6 @@ export async function PATCH(request: Request, { params }: RouteProps) {
 
     return NextResponse.json(list);
   } catch (error) {
-    console.error("[lists/PATCH] failed:", error);
-    return NextResponse.json(
-      { error: describeError(error) || "Unable to update list" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to update list");
   }
 }

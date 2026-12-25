@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { errorResponse } from "@/lib/api-errors";
 import { runSessionRpc } from "@/lib/custom-auth";
 
 const schema = z.object({
@@ -27,10 +28,6 @@ export async function POST(request: Request, { params }: RouteProps) {
 
     return NextResponse.json(result ?? { ok: true });
   } catch (error) {
-    console.error("[lists/categories/reorder POST] failed:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unable to reorder categories" },
-      { status: 400 },
-    );
+    return errorResponse(error, "Unable to reorder categories");
   }
 }
